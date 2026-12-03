@@ -181,6 +181,32 @@ def extract_text(value: Any) -> str:
     return str(value).strip()
 
 
+def extract_stream_chunk_text(value: Any) -> str:
+    """Trích xuất mảnh văn bản streaming, giữ nguyên khoảng trắng giữa các token."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    if isinstance(value, list):
+        return "".join(extract_stream_chunk_text(item) for item in value)
+    if isinstance(value, dict):
+        block_type = str(value.get("type") or "").lower().strip()
+        if block_type in {"thinking", "reasoning", "thought", "signature"}:
+            return ""
+        for key in ("text", "content", "message", "answer", "value"):
+            if key in value:
+                chunk = extract_stream_chunk_text(value.get(key))
+                if chunk:
+                    return chunk
+        if "parts" in value:
+            return extract_stream_chunk_text(value.get("parts"))
+        if block_type:
+            return ""
+    return ""
+
+
 def get_message_content(item: Dict[str, Any]) -> str:
     return extract_text(item)
 
@@ -773,8 +799,21 @@ async def startup_event():
     print(f"✅ Đã nạp {len(pest_records)} hồ sơ sâu bệnh ({video_total} video) từ Firestore vào bộ nhớ đệm.")
     print("✅ Hệ thống AI đã sẵn sàng phục vụ App của bạn!")
 
-@app.post("/api/chat", response_model=ChatResponse, dependencies=[Depends(verify_security)])
-async def chat_endpoint(payload: Any = Body(...)):
+def _iter_llm_stream_chunks(selected_llm: Any, messages: list):
+    """Yield text deltas từ Gemini/DeepSeek `.stream()`, tự fallback `.invoke()` nếu cần."""
+    if hasattr(selected_llm, "stream"):
+        for chunk in selected_llm.stream(messages):
+            delta = extract_stream_chunk_text(getattr(chunk, "content", chunk))
+            if delta:
+                yield delta
+    else:
+        resp = selected_llm.invoke(messages)
+        full = extract_text(getattr(resp, "content", ""))
+        if full:
+            yield full
+
+
+def _prepare_text_chat_state(payload: Any) -> Dict[str, Any]:
     if not retrievers or not llms:
         raise HTTPException(status_code=500, detail="Hệ thống AI chưa sẵn sàng")
 
@@ -787,180 +826,218 @@ async def chat_endpoint(payload: Any = Body(...)):
         requested_model = "gemini"
     selected_llm = llms[requested_model]
 
-    try:
-        selected_retriever = retrievers.get("expert") if requested_model == "deepseek" else retrievers.get("standard")
-        current_system_template = system_template_expert if requested_model == "deepseek" else system_template_standard
+    selected_retriever = retrievers.get("expert") if requested_model == "deepseek" else retrievers.get("standard")
+    current_system_template = system_template_expert if requested_model == "deepseek" else system_template_standard
 
-        # 1. Phân loại ý định bằng LLM siêu nhẹ (Router)
-        router_llm = llms.get("gemini", selected_llm)
-        intent = analyze_user_intent(request["question"], request["history"], router_llm)
-        print(f"[Router] User Intent: {intent}")
+    router_llm = llms.get("gemini", selected_llm)
+    intent = analyze_user_intent(request["question"], request["history"], router_llm)
+    print(f"[Router] User Intent: {intent}")
 
-        recent_history_items = [
-            msg.get("content", "").strip()
-            for msg in request["history"][-6:]
-            if msg.get("content", "").strip()
-            and not msg.get("content", "").strip().startswith(("❌", "😔"))
-        ]
-        recent_history_text = " - ".join(recent_history_items[-4:])
+    recent_history_items = [
+        msg.get("content", "").strip()
+        for msg in request["history"][-6:]
+        if msg.get("content", "").strip()
+        and not msg.get("content", "").strip().startswith(("❌", "😔"))
+    ]
+    recent_history_text = " - ".join(recent_history_items[-4:])
 
-        # 2. Tra cứu Kho dữ liệu Sâu bệnh, Hình ảnh & Video (pest_diseases trên RAM < 1ms) TRƯỚC khi nhúng PDF RAG
-        pest_disease_context = ""
-        pre_matched_images: List[Dict[str, str]] = []
-        pre_matched_videos: List[Dict[str, Any]] = []
-        img_requested = False
-        video_requested = False
+    pest_disease_context = ""
+    pre_matched_images: List[Dict[str, str]] = []
+    pre_matched_videos: List[Dict[str, Any]] = []
+    img_requested = False
+    video_requested = False
 
-        if intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"}:
+    if intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"}:
+        pest_disease_context, pre_matched_images, pre_matched_videos, img_requested, video_requested = build_pest_disease_media_context(
+            request["question"],
+            recent_history_text,
+        )
+    elif intent == "FARM_QUERY":
+        if search_pest_diseases(request["question"], min_score=70, limit=1):
             pest_disease_context, pre_matched_images, pre_matched_videos, img_requested, video_requested = build_pest_disease_media_context(
                 request["question"],
                 recent_history_text,
             )
-        elif intent == "FARM_QUERY":
-            # Phòng hờ Router xếp câu hỏi tên sâu bệnh vào FARM_QUERY (kiểm tra trên RAM < 1ms)
-            if search_pest_diseases(request["question"], min_score=70, limit=1):
-                pest_disease_context, pre_matched_images, pre_matched_videos, img_requested, video_requested = build_pest_disease_media_context(
-                    request["question"],
-                    recent_history_text,
-                )
 
-        # 3. Xử lý tài liệu PDF tham khảo (bỏ qua bước nhúng chậm nếu user chỉ xin xem ảnh/video và kho Ea Agri đã khớp sẵn)
-        docs = []
-        retrieval_query = ""
-        analysis_query = request["question"].strip().lower()
-        fast_media_hit = (
-            intent == "DISEASE_IMAGE"
-            and is_media_request(request["question"])
-            and len(request["question"].split()) <= 6
-            and bool(pre_matched_images or pre_matched_videos)
+    docs = []
+    retrieval_query = ""
+    analysis_query = request["question"].strip().lower()
+    fast_media_hit = (
+        intent == "DISEASE_IMAGE"
+        and is_media_request(request["question"])
+        and len(request["question"].split()) <= 6
+        and bool(pre_matched_images or pre_matched_videos)
+    )
+
+    if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"} and not fast_media_hit:
+        retrieval_query = build_retrieval_query(request["question"], request["history"])
+        docs = selected_retriever.invoke(retrieval_query)
+        analysis_query = build_analysis_query(request["question"], request["history"])
+    elif intent == "FARM_INFO":
+        analysis_query = build_analysis_query(request["question"], request["history"])
+
+    context_parts = []
+    raw_source_files: List[str] = []
+    seen_raw_sources = set()
+    for doc in docs:
+        source_file = os.path.basename(doc.metadata.get("source", "Tài liệu ẩn"))
+        if source_file not in seen_raw_sources:
+            seen_raw_sources.add(source_file)
+            raw_source_files.append(source_file)
+        context_parts.append(f"[Nguồn: {source_file}]\n{doc.page_content}")
+
+    context = "\n\n".join(context_parts)
+    if retrieval_query:
+        print(f"[rag] query='{retrieval_query[:160]}' sources={raw_source_files}")
+    elif fast_media_hit:
+        print("[rag] Fast media hit from pest_diseases RAM cache, skipped heavy PDF embedding.")
+
+    farm_context = ""
+    if intent in {"DISEASE_DIAGNOSIS", "FARM_INFO"}:
+        farm_context = get_farm_context(request.get("user_id"), analysis_query)
+        print(
+            "[api/chat] "
+            f"user={mask_user_id(request.get('user_id'))} "
+            f"farm_context_chars={len(farm_context)}"
         )
 
-        if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"} and not fast_media_hit:
-            retrieval_query = build_retrieval_query(request["question"], request["history"])
-            docs = selected_retriever.invoke(retrieval_query)
-            analysis_query = build_analysis_query(request["question"], request["history"])
-        elif intent == "FARM_INFO":
-            analysis_query = build_analysis_query(request["question"], request["history"])
+    prompt_parts = []
+    if farm_context:
+        prompt_parts.append(f"Ngữ cảnh vườn từ app:\n{farm_context}")
+    if pest_disease_context:
+        prompt_parts.append(pest_disease_context)
+    if context:
+        prompt_parts.append(f"Tài liệu tham khảo:\n{context}")
+    prompt_parts.append(f"Câu hỏi của người dùng: {request['question']}")
+    prompt = "\n\n".join(prompt_parts)
 
-        # 4. Xử lý nguồn tham khảo (giữ thứ tự ưu tiên độ liên quan từ Retriever)
-        context_parts = []
-        raw_source_files: List[str] = []
-        seen_raw_sources = set()
-        for doc in docs:
-            source_file = os.path.basename(doc.metadata.get("source", "Tài liệu ẩn"))
-            if source_file not in seen_raw_sources:
-                seen_raw_sources.add(source_file)
-                raw_source_files.append(source_file)
-            context_parts.append(f"[Nguồn: {source_file}]\n{doc.page_content}")
-            
-        context = "\n\n".join(context_parts)
-        if retrieval_query:
-            print(
-                "[rag] "
-                f"query='{retrieval_query[:160]}' "
-                f"sources={raw_source_files}"
-            )
-        elif fast_media_hit:
-            print("[rag] Fast media hit from pest_diseases RAM cache, skipped heavy PDF embedding.")
+    messages = [SystemMessage(content=current_system_template)]
+    for msg in request["history"]:
+        if msg["role"] == "user":
+            messages.append(HumanMessage(content=msg["content"]))
+        elif msg["role"] == "assistant":
+            messages.append(AIMessage(content=msg["content"]))
+    messages.append(HumanMessage(content=prompt))
 
-        # 5. Lấy nhật ký vườn (Chỉ khi chẩn đoán bệnh thực tế cho vườn hoặc hỏi thông tin vườn)
-        farm_context = ""
-        if intent in {"DISEASE_DIAGNOSIS", "FARM_INFO"}:
-            farm_context = get_farm_context(request.get("user_id"), analysis_query)
-            print(
-                "[api/chat] "
-                f"user={mask_user_id(request.get('user_id'))} "
-                f"farm_context_chars={len(farm_context)}"
-            )
+    return {
+        "request": request,
+        "selected_llm": selected_llm,
+        "intent": intent,
+        "recent_history_text": recent_history_text,
+        "pest_disease_context": pest_disease_context,
+        "pre_matched_images": pre_matched_images,
+        "pre_matched_videos": pre_matched_videos,
+        "img_requested": img_requested,
+        "video_requested": video_requested,
+        "raw_source_files": raw_source_files,
+        "messages": messages,
+    }
 
-        prompt_parts = []
-        if farm_context:
-            prompt_parts.append(f"Ngữ cảnh vườn từ app:\n{farm_context}")
 
-        if pest_disease_context:
-            prompt_parts.append(pest_disease_context)
+def _build_text_chat_response(raw_answer: str, state: Dict[str, Any]) -> ChatResponse:
+    request = state["request"]
+    intent = state["intent"]
+    follow_up_questions = (
+        []
+        if intent == "GREETING_OR_GENERAL"
+        else extract_follow_up_questions(raw_answer)
+    )
+    follow_up_options = build_follow_up_options(follow_up_questions)
+    answer = finalize_answer(raw_answer, follow_up_questions)
 
-        if context:
-            prompt_parts.append(f"Tài liệu tham khảo:\n{context}")
-            
-        prompt_parts.append(f"Câu hỏi của người dùng: {request['question']}")
-        prompt = "\n\n".join(prompt_parts)
-        
-        # 6. Tạo lịch sử tin nhắn
-        messages = [SystemMessage(content=current_system_template)]
-        for msg in request["history"]:
-            if msg["role"] == "user":
-                messages.append(HumanMessage(content=msg["content"]))
-            elif msg["role"] == "assistant":
-                messages.append(AIMessage(content=msg["content"]))
-                
-        messages.append(HumanMessage(content=prompt))
-        
-        # 7. Trả lời
-        response = selected_llm.invoke(messages)
+    disease_images_data: List[Dict[str, str]] = list(state["pre_matched_images"])
+    disease_videos_data: List[Dict[str, Any]] = list(state["pre_matched_videos"])
+    img_requested = state["img_requested"]
+    video_requested = state["video_requested"]
+
+    if intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"} and (
+        (not disease_images_data and not img_requested)
+        or (not disease_videos_data and not video_requested)
+    ):
+        post_images, post_videos = fetch_disease_media(
+            request["question"],
+            answer,
+            state["recent_history_text"],
+        )
+        if not disease_images_data and not img_requested:
+            disease_images_data = post_images
+        if not disease_videos_data and not video_requested:
+            disease_videos_data = post_videos
+
+    disease_images = [
+        DiseaseImage(name=item["name"], imageUrl=item["imageUrl"])
+        for item in disease_images_data[:3]
+    ]
+    disease_videos = [
+        DiseaseVideo(**item)
+        for item in disease_videos_data[:4]
+    ]
+
+    candidate_sources = build_clean_sources(
+        state["raw_source_files"],
+        has_pest_disease_db=bool(state["pest_disease_context"] or disease_images or disease_videos),
+    )
+    final_sources = (
+        candidate_sources
+        if should_append_sources(answer, candidate_sources, request["question"])
+        else []
+    )
+
+    return ChatResponse(
+        answer=answer,
+        sources=final_sources,
+        needs_follow_up=bool(follow_up_questions),
+        follow_up_questions=follow_up_questions,
+        follow_up_options=follow_up_options,
+        images=disease_images,
+        videos=disease_videos,
+    )
+
+
+@app.post("/api/chat", response_model=ChatResponse, dependencies=[Depends(verify_security)])
+async def chat_endpoint(payload: Any = Body(...)):
+    try:
+        state = _prepare_text_chat_state(payload)
+        response = state["selected_llm"].invoke(state["messages"])
         raw_answer = extract_text(response.content)
-        follow_up_questions = (
-            []
-            if intent == "GREETING_OR_GENERAL"
-            else extract_follow_up_questions(raw_answer)
-        )
-        follow_up_options = build_follow_up_options(follow_up_questions)
-        answer = finalize_answer(
-            raw_answer,
-            follow_up_questions,
-        )
-
-        # 8. Tổng hợp hình ảnh & video sâu bệnh minh họa
-        disease_images_data: List[Dict[str, str]] = list(pre_matched_images)
-        disease_videos_data: List[Dict[str, Any]] = list(pre_matched_videos)
-        if intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"} and (
-            (not disease_images_data and not img_requested)
-            or (not disease_videos_data and not video_requested)
-        ):
-            # Trường hợp người dùng chỉ tả triệu chứng, và câu trả lời của AI mới chẩn đoán ra tên bệnh cụ thể
-            post_images, post_videos = fetch_disease_media(
-                request["question"],
-                answer,
-                recent_history_text,
-            )
-            if not disease_images_data and not img_requested:
-                disease_images_data = post_images
-            if not disease_videos_data and not video_requested:
-                disease_videos_data = post_videos
-
-        disease_images = [
-            DiseaseImage(name=item["name"], imageUrl=item["imageUrl"])
-            for item in disease_images_data[:3]
-        ]
-        disease_videos = [
-            DiseaseVideo(**item)
-            for item in disease_videos_data[:4]
-        ]
-
-        # 9. Chuẩn hóa danh sách nguồn tài liệu tham khảo (chỉ trả về khi câu trả lời thực sự dựa trên kho tài liệu)
-        candidate_sources = build_clean_sources(
-            raw_source_files,
-            has_pest_disease_db=bool(pest_disease_context or disease_images or disease_videos),
-        )
-        final_sources = (
-            candidate_sources
-            if should_append_sources(answer, candidate_sources, request["question"])
-            else []
-        )
-
-        return ChatResponse(
-            answer=answer,
-            sources=final_sources,
-            needs_follow_up=bool(follow_up_questions),
-            follow_up_questions=follow_up_questions,
-            follow_up_options=follow_up_options,
-            images=disease_images,
-            videos=disease_videos,
-        )
+        return _build_text_chat_response(raw_answer, state)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/chat-stream", dependencies=[Depends(verify_security)])
+async def chat_stream_endpoint(payload: Any = Body(...)):
+    from fastapi.responses import StreamingResponse
+    import json as _stream_json
+
+    if not retrievers or not llms:
+        raise HTTPException(status_code=500, detail="Hệ thống AI chưa sẵn sàng")
+
+    def _event_stream():
+        try:
+            yield _stream_json.dumps({"type": "status", "message": "Đang tra cứu dữ liệu..."}, ensure_ascii=False) + "\n"
+            state = _prepare_text_chat_state(payload)
+            chunks: List[str] = []
+            for delta in _iter_llm_stream_chunks(state["selected_llm"], state["messages"]):
+                chunks.append(delta)
+                yield _stream_json.dumps({"type": "chunk", "delta": delta}, ensure_ascii=False) + "\n"
+
+            raw_answer = "".join(chunks).strip()
+            chat_resp = _build_text_chat_response(raw_answer, state)
+            done_payload = chat_resp.model_dump()
+            done_payload["type"] = "done"
+            yield _stream_json.dumps(done_payload, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            print(f"[api/chat-stream] Error: {exc}")
+            yield _stream_json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 import base64 as _vision_base64
@@ -1051,25 +1128,26 @@ def _dedupe_media_dicts(items: list, key_field: str) -> list:
     return result
 
 
-@app.post("/api/chat-with-images", response_model=ChatResponse, dependencies=[Depends(verify_security)])
-async def chat_with_images_endpoint(
-    files: List[UploadFile] = File(...),
-    question: str = Form(""),
-    history: str = Form("[]"),
-    model_provider: str = Form("gemini"),
-    user_id: Optional[str] = Form(None),
-    userId: Optional[str] = Form(None),
-):
+async def _read_uploaded_images(files: List[UploadFile]) -> list:
     raw_images = []
     for f in (files or [])[:5]:
         content = await f.read()
         if content:
             mime = _detect_image_mime(content)
             raw_images.append((f.filename or "leaf.jpg", content, mime))
-
     if not raw_images:
         raise HTTPException(status_code=400, detail="Vui lòng gửi ít nhất 1 hình ảnh hợp lệ.")
+    return raw_images
 
+
+def _prepare_image_chat_state(
+    raw_images: list,
+    question: str,
+    history: str,
+    model_provider: str,
+    user_id: Optional[str],
+    userId: Optional[str],
+) -> Dict[str, Any]:
     data_urls = [
         f"data:{mime};base64,{_vision_base64.b64encode(raw).decode('utf-8')}"
         for _, raw, mime in raw_images
@@ -1080,7 +1158,6 @@ async def chat_with_images_endpoint(
     )
     uid = (userId or user_id or "").strip() or None
 
-    # Parse lịch sử hội thoại an toàn
     history_items = []
     try:
         parsed_hist = _vision_json.loads(history) if history else []
@@ -1098,7 +1175,6 @@ async def chat_with_images_endpoint(
                 history_lines.append(f"{role_label}: {text_val[:220]}")
     history_text = "\n".join(history_lines)
 
-    # T = 0: Chạy SONG SONG YOLO nội bộ (Port 8001) + Đọc Nhật ký nông hộ trên Firestore
     def _safe_farm_ctx() -> str:
         if not uid:
             return ""
@@ -1134,7 +1210,6 @@ async def chat_with_images_endpoint(
         else "Không phát hiện 5 bệnh sầu riêng trong tập huấn luyện YOLO nội bộ."
     )
 
-    # Tra nhanh kho sâu bệnh trong RAM (< 1ms) + truy xuất nhanh tài liệu PDF nội bộ
     lookup_query = f"{effective_question} {' '.join(detected_names)}".strip()
     pest_prompt_text, pre_images, pre_videos, _, _ = build_pest_disease_media_context(
         lookup_query, history_text
@@ -1159,7 +1234,6 @@ async def chat_with_images_endpoint(
 
     rag_context_text = "\n\n".join(rag_snippets) if rag_snippets else "(Chưa có trích đoạn PDF khớp trực tiếp.)"
 
-    # Chọn LLM Vision (Gemini / DeepSeek Vision)
     provider_key = "deepseek" if str(model_provider).lower() == "deepseek" else "gemini"
     selected_llm = llms.get(provider_key) or llms.get("gemini") or llms.get("deepseek")
     if selected_llm is None:
@@ -1196,22 +1270,40 @@ async def chat_with_images_endpoint(
         {"type": "image_url", "image_url": {"url": url}} for url in data_urls
     ]
 
-    try:
-        ai_response = selected_llm.invoke([
-            _VisionSystemMessage(content=system_prompt),
-            _VisionHumanMessage(content=human_content),
-        ])
-        answer_text = extract_text(getattr(ai_response, "content", "")).strip()
-        if not answer_text:
-            answer_text = "Ea AI đã xem ảnh nhưng chưa đọc được rõ triệu chứng. Bà con vui lòng chụp cận cảnh hơn giúp Ea AI nhé!"
-    except Exception as llm_exc:
-        print(f"[ChatWithImages] Lỗi Vision LLM ({provider_key}): {llm_exc}")
-        raise HTTPException(status_code=502, detail=f"Lỗi phân tích ảnh AI: {str(llm_exc)}")
+    messages = [
+        _VisionSystemMessage(content=system_prompt),
+        _VisionHumanMessage(content=human_content),
+    ]
 
-    # Tra cứu hậu kiểm media từ pest_diseases dựa trên câu trả lời của Vision LLM
-    post_images, post_videos = fetch_disease_media(lookup_query, answer_text, history_text)
-    merged_images = _dedupe_media_dicts(list(pre_images or []) + list(post_images or []), "imageUrl")
-    merged_videos = _dedupe_media_dicts(list(pre_videos or []) + list(post_videos or []), "url")
+    return {
+        "provider_key": provider_key,
+        "selected_llm": selected_llm,
+        "messages": messages,
+        "effective_question": effective_question,
+        "lookup_query": lookup_query,
+        "history_text": history_text,
+        "pest_prompt_text": pest_prompt_text,
+        "pre_images": pre_images,
+        "pre_videos": pre_videos,
+        "raw_source_files": raw_source_files,
+        "yolo_res": yolo_res,
+        "yolo_diseases": yolo_diseases,
+    }
+
+
+def _build_image_chat_response(answer_text: str, state: Dict[str, Any]) -> ChatResponse:
+    clean_answer = (answer_text or "").strip() or (
+        "Ea AI đã xem ảnh nhưng chưa đọc được rõ triệu chứng. Bà con vui lòng chụp cận cảnh hơn giúp Ea AI nhé!"
+    )
+    post_images, post_videos = fetch_disease_media(
+        state["lookup_query"], clean_answer, state["history_text"]
+    )
+    merged_images = _dedupe_media_dicts(
+        list(state["pre_images"] or []) + list(post_images or []), "imageUrl"
+    )
+    merged_videos = _dedupe_media_dicts(
+        list(state["pre_videos"] or []) + list(post_videos or []), "url"
+    )
 
     disease_images = [
         DiseaseImage(name=item["name"], imageUrl=item["imageUrl"])
@@ -1225,25 +1317,82 @@ async def chat_with_images_endpoint(
     ]
 
     candidate_sources = build_clean_sources(
-        raw_source_files,
-        has_pest_disease_db=bool(pest_prompt_text or disease_images or disease_videos),
+        state["raw_source_files"],
+        has_pest_disease_db=bool(state["pest_prompt_text"] or disease_images or disease_videos),
     )
     final_sources = (
         candidate_sources
-        if should_append_sources(answer_text, candidate_sources, effective_question)
+        if should_append_sources(clean_answer, candidate_sources, state["effective_question"])
         else []
     )
 
     return ChatResponse(
-        answer=answer_text,
+        answer=clean_answer,
         sources=final_sources,
         needs_follow_up=False,
         follow_up_questions=[],
         follow_up_options=[],
         images=disease_images,
         videos=disease_videos,
-        processed_images=yolo_res.get("processed_images", []),
-        yolo_detections=yolo_diseases,
+        processed_images=state["yolo_res"].get("processed_images", []),
+        yolo_detections=state["yolo_diseases"],
+    )
+
+
+@app.post("/api/chat-with-images", response_model=ChatResponse, dependencies=[Depends(verify_security)])
+async def chat_with_images_endpoint(
+    files: List[UploadFile] = File(...),
+    question: str = Form(""),
+    history: str = Form("[]"),
+    model_provider: str = Form("gemini"),
+    user_id: Optional[str] = Form(None),
+    userId: Optional[str] = Form(None),
+):
+    raw_images = await _read_uploaded_images(files)
+    state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId)
+    try:
+        ai_response = state["selected_llm"].invoke(state["messages"])
+        answer_text = extract_text(getattr(ai_response, "content", ""))
+    except Exception as llm_exc:
+        print(f"[ChatWithImages] Lỗi Vision LLM ({state['provider_key']}): {llm_exc}")
+        raise HTTPException(status_code=502, detail=f"Lỗi phân tích ảnh AI: {str(llm_exc)}")
+    return _build_image_chat_response(answer_text, state)
+
+
+@app.post("/api/chat-with-images-stream", dependencies=[Depends(verify_security)])
+async def chat_with_images_stream_endpoint(
+    files: List[UploadFile] = File(...),
+    question: str = Form(""),
+    history: str = Form("[]"),
+    model_provider: str = Form("gemini"),
+    user_id: Optional[str] = Form(None),
+    userId: Optional[str] = Form(None),
+):
+    from fastapi.responses import StreamingResponse
+
+    raw_images = await _read_uploaded_images(files)
+
+    def _event_stream():
+        try:
+            yield _vision_json.dumps({"type": "status", "message": "Đang phân tích hình ảnh..."}, ensure_ascii=False) + "\n"
+            state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId)
+            chunks: List[str] = []
+            for delta in _iter_llm_stream_chunks(state["selected_llm"], state["messages"]):
+                chunks.append(delta)
+                yield _vision_json.dumps({"type": "chunk", "delta": delta}, ensure_ascii=False) + "\n"
+
+            resp_obj = _build_image_chat_response("".join(chunks), state)
+            done_payload = resp_obj.model_dump()
+            done_payload["type"] = "done"
+            yield _vision_json.dumps(done_payload, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            print(f"[ChatWithImagesStream] Error: {exc}")
+            yield _vision_json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

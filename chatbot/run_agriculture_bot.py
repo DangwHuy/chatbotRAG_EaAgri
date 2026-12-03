@@ -69,7 +69,7 @@ class DeepSeekChat:
 
         return {"role": role, "content": content}
 
-    def invoke(self, messages):
+    def _prepare_request(self, messages):
         has_images = any(self._message_has_images(m) for m in messages)
         payload_messages = [self._convert_message(message) for message in messages]
 
@@ -84,6 +84,10 @@ class DeepSeekChat:
                 if m_name and m_name not in candidate_models:
                     candidate_models.append(m_name)
 
+        return has_images, payload_messages, candidate_models
+
+    def invoke(self, messages):
+        has_images, payload_messages, candidate_models = self._prepare_request(messages)
         last_response = None
         for idx, model_name in enumerate(candidate_models):
             response = requests.post(
@@ -105,6 +109,59 @@ class DeepSeekChat:
             response.raise_for_status()
             data = response.json()
             return SimpleNamespace(content=data["choices"][0]["message"]["content"])
+
+        last_response.raise_for_status()
+
+    def stream(self, messages):
+        import json as _json
+
+        has_images, payload_messages, candidate_models = self._prepare_request(messages)
+        last_response = None
+        for idx, model_name in enumerate(candidate_models):
+            response = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_name,
+                    "temperature": self.temperature,
+                    "messages": payload_messages,
+                    "stream": True,
+                },
+                stream=True,
+                timeout=75 if has_images else 60,
+            )
+            last_response = response
+            if response.status_code in (400, 404) and idx + 1 < len(candidate_models):
+                response.close()
+                continue
+            response.raise_for_status()
+            response.encoding = "utf-8"
+            try:
+                for raw_line in response.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_json = _json.loads(data_str)
+                    except Exception:
+                        continue
+                    choices = chunk_json.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if delta:
+                        yield SimpleNamespace(content=delta)
+            finally:
+                response.close()
+            return
 
         last_response.raise_for_status()
 
