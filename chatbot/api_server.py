@@ -8,13 +8,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # Import hàm khởi tạo từ file cũ để tận dụng logic có sẵn
 from farm_context import (
-    build_pest_disease_prompt_context,
-    fetch_disease_images,
+    build_pest_disease_media_context,
+    fetch_disease_media,
     fetch_farm_records,
     format_farm_context,
     get_farm_context,
     get_firestore_client,
-    is_image_request,
+    is_media_request,
     mask_user_id,
     search_pest_diseases,
     _get_pest_diseases_records,
@@ -48,10 +48,10 @@ Quy tắc xưng hô: Chỉ chào ở lượt đầu tiên hoặc khi người d�
 Quy tắc trả lời:
 1. Trả lời NGẮN GỌN, đi thẳng vào trọng tâm, dưới 150 chữ. Ưu tiên gạch đầu dòng dễ đọc.
 2. Ưu tiên dựa vào Kho dữ liệu Sâu bệnh và Tài liệu tham khảo của Ea Agri được cung cấp bên dưới (tuyệt đối không dùng từ "RAG", hãy gọi là "kho dữ liệu của Ea Agri"). Nếu kho dữ liệu chưa có, dùng kiến thức nông nghiệp thực tế để hỗ trợ.
-3. QUY TẮC HÌNH ẢNH SÂU BỆNH (RẤT QUAN TRỌNG):
-   - Ứng dụng Ea Agri CÓ tích hợp kho hình ảnh sâu bệnh thực tế tự động hiển thị ngay bên dưới tin nhắn của bạn.
-   - Khi ngữ cảnh báo [TRẠNG THÁI HÌNH ẢNH: Hệ thống ĐÃ TỰ ĐỘNG ĐÍNH KÈM...]: TUYỆT ĐỐI KHÔNG ĐƯỢC nói "không thể hiển thị hình ảnh trực tiếp". Hãy chủ động mời bà con xem ảnh thực tế ngay bên dưới và chỉ ra 2-3 dấu hiệu nhận diện chính trên ảnh.
-   - Chỉ khi người dùng xin xem ảnh mà ngữ cảnh báo chưa có ảnh trong kho, mới trả lời lịch sự: "Hiện kho hình ảnh của Ea Agri chưa cập nhật ảnh chụp thực tế cho bệnh này" rồi mô tả dấu hiệu nhận biết.
+3. QUY TẮC HÌNH ẢNH & VIDEO SÂU BỆNH (RẤT QUAN TRỌNG):
+   - Ứng dụng Ea Agri CÓ tích hợp kho hình ảnh và video mô phỏng sâu bệnh thực tế tự động hiển thị ngay bên dưới tin nhắn của bạn kèm tên bệnh.
+   - Khi ngữ cảnh báo [TRẠNG THÁI HÌNH ẢNH] hoặc [TRẠNG THÁI VIDEO] đã tự động đính kèm: TUYỆT ĐỐI KHÔNG ĐƯỢC nói "không thể hiển thị hình ảnh/video trực tiếp". Hãy nêu đúng tên bệnh, chủ động mời bà con xem ảnh/video thực tế ngay bên dưới và chỉ ra 2-3 dấu hiệu nhận diện chính.
+   - Chỉ khi người dùng xin xem ảnh/video mà ngữ cảnh báo chưa có trong kho, mới trả lời lịch sự là kho dữ liệu Ea Agri chưa cập nhật cho bệnh này rồi mô tả dấu hiệu nhận biết.
 4. Đối với nhật ký vườn: Chỉ nhắc nếu thực sự liên quan đến câu hỏi.
 """
 
@@ -60,9 +60,9 @@ Hãy xưng hô là "tôi" hoặc "Ea Agri", gọi người dùng là "bà con". 
 Nhiệm vụ: Chẩn đoán nguyên nhân cốt lõi, đối chiếu kho dữ liệu của Ea Agri (không dùng từ "RAG") và đưa ra phác đồ chuẩn xác.
 QUAN TRỌNG: Nông dân rất bận và không thích đọc dài. BẮT BUỘC trả lời thật NGẮN GỌN, SÚC TÍCH (tối đa 200 - 250 chữ). TUYỆT ĐỐI KHÔNG dùng câu văn dài dòng lê thê. Dùng gạch đầu dòng ngắn, in đậm từ khóa chính (tên bệnh, hoạt chất/thuốc, hành động).
 
-CRITICAL RULE ĐỐI VỚI HÌNH ẢNH SÂU BỆNH:
-- Ứng dụng Ea Agri CÓ kho hình ảnh bệnh thực tế tự động đính kèm ngay bên dưới câu trả lời của bạn. TUYỆT ĐỐI CẤM nói "không thể hiển thị hình ảnh trực tiếp".
-- Khi ngữ cảnh có [TRẠNG THÁI HÌNH ẢNH: Hệ thống ĐÃ TỰ ĐỘNG ĐÍNH KÈM...]: Hãy mời bà con đối chiếu trực tiếp với hình ảnh thực tế đính kèm bên dưới. Nếu bà con chỉ hỏi xin hình ảnh nhận biết bệnh, hãy tập trung chỉ rõ đặc điểm nhận diện trên ảnh (vị trí, màu sắc, hình thái vết bệnh) và hướng xử lý tóm tắt.
+CRITICAL RULE ĐỐI VỚI HÌNH ẢNH & VIDEO SÂU BỆNH:
+- Ứng dụng Ea Agri CÓ kho hình ảnh và video mô phỏng bệnh thực tế tự động đính kèm ngay bên dưới câu trả lời của bạn kèm tên bệnh. TUYỆT ĐỐI CẤM nói "không thể hiển thị hình ảnh" hay "không gửi được video".
+- Khi ngữ cảnh có [TRẠNG THÁI HÌNH ẢNH] hoặc [TRẠNG THÁI VIDEO] đã tự động đính kèm: Hãy nêu rõ tên bệnh và mời bà con đối chiếu trực tiếp với hình ảnh / video thực tế đính kèm bên dưới. Nếu bà con chỉ hỏi xin xem ảnh hoặc video bệnh, hãy tập trung chỉ rõ đặc điểm nhận diện và hướng xử lý tóm tắt.
 
 CRITICAL RULE ĐỐI VỚI NHẬT KÝ VƯỜN: 
 1. Nông dân có thể sở hữu nhiều mảnh vườn khác nhau. Tên vườn được ghi trong ngoặc vuông (vd: [Vườn Của Huy], [Vườn Chú Hai]) ở đầu mỗi hoạt động. TUYỆT ĐỐI KHÔNG gộp chung các hoạt động của Vườn A sang Vườn B để tránh chẩn đoán sai.
@@ -100,6 +100,19 @@ class DiseaseImage(BaseModel):
     imageUrl: str
 
 
+class DiseaseVideo(BaseModel):
+    id: str = ""
+    diseaseName: str
+    url: str
+    title: str = ""
+    label: str = ""
+    caption: str = ""
+    thumbnailUrl: str = ""
+    mimeType: str = ""
+    durationSec: int = 0
+    order: int = 0
+
+
 class ChatResponse(BaseModel):
     answer: str
     sources: List[str]
@@ -107,6 +120,7 @@ class ChatResponse(BaseModel):
     follow_up_questions: List[str] = []
     follow_up_options: List[FollowUpOption] = []
     images: List[DiseaseImage] = []
+    videos: List[DiseaseVideo] = []
 
 
 class FarmContextDebugResponse(BaseModel):
@@ -705,10 +719,10 @@ def verify_security(
 def analyze_user_intent(question: str, history: List[Dict[str, str]], llm) -> str:
     from langchain_core.messages import SystemMessage, HumanMessage
 
-    # Tối ưu tốc độ & tiết kiệm token: nhận diện tức thì câu chào ngắn hoặc câu xin xem ảnh bệnh
+    # Tối ưu tốc độ & tiết kiệm token: nhận diện tức thì câu chào ngắn hoặc câu xin xem ảnh/video bệnh
     if is_greeting_question(question):
         return "GREETING_OR_GENERAL"
-    if is_image_request(question):
+    if is_media_request(question):
         return "DISEASE_IMAGE"
     
     prompt = f"""Bạn là một hệ thống phân loại ý định người dùng (Intent Router) cho Chatbot Nông nghiệp.
@@ -717,7 +731,7 @@ Dựa vào câu hỏi hiện tại và lịch sử chat, hãy phân loại ý đ
 1. GREETING_OR_GENERAL: Người dùng chỉ chào hỏi, cảm ơn, tán gẫu.
 2. FARM_QUERY: Người dùng hỏi kiến thức kỹ thuật canh tác chung (ví dụ: thời gian thu hoạch, mật độ trồng, kỹ thuật bón phân chung).
 3. FARM_INFO: Người dùng hỏi thông tin cá nhân về vườn hoặc nhật ký của họ (ví dụ: "tôi có bao nhiêu vườn", "hoạt động gần đây của tôi", "tổng số vườn").
-4. DISEASE_IMAGE: Người dùng yêu cầu xem hình ảnh sâu bệnh hoặc hỏi thông tin nhận biết một loại sâu/bệnh chung mà chưa nhắc tới tình trạng vườn riêng của họ (ví dụ: "hình ảnh đốm rong", "cho xem ảnh nấm hồng", "bệnh thán thư là gì").
+4. DISEASE_IMAGE: Người dùng yêu cầu xem hình ảnh hoặc video sâu bệnh, hoặc hỏi thông tin nhận biết một loại sâu/bệnh chung mà chưa nhắc tới tình trạng vườn riêng của họ (ví dụ: "hình ảnh đốm rong", "video bệnh thán thư", "cho xem ảnh nấm hồng", "bệnh thán thư là gì").
 5. DISEASE_DIAGNOSIS: Người dùng mô tả triệu chứng bất thường trên cây trong vườn của họ, hoặc cần chẩn đoán, tư vấn phác đồ điều trị sâu bệnh cho vườn của họ.
 
 Lịch sử chat gần nhất: {history[-2:] if history else 'Không có'}
@@ -741,7 +755,11 @@ async def startup_event():
     print("Đang khởi tạo hệ thống AI cho FastAPI...")
     retrievers, llms = initialize_rag()
     pest_records = _get_pest_diseases_records()
-    print(f"✅ Đã nạp {len(pest_records)} hồ sơ sâu bệnh & hình ảnh từ Firestore vào bộ nhớ đệm.")
+    video_total = sum(
+        len(data.get("videos") or []) or (1 if str(data.get("videoUrl") or "").strip() else 0)
+        for _, data in pest_records
+    )
+    print(f"✅ Đã nạp {len(pest_records)} hồ sơ sâu bệnh ({video_total} video) từ Firestore vào bộ nhớ đệm.")
     print("✅ Hệ thống AI đã sẵn sàng phục vụ App của bạn!")
 
 @app.post("/api/chat", response_model=ChatResponse, dependencies=[Depends(verify_security)])
@@ -803,20 +821,22 @@ async def chat_endpoint(payload: Any = Body(...)):
                 f"sources={raw_source_files}"
             )
 
-        # 4. Tra cứu Kho dữ liệu Sâu bệnh & Hình ảnh (pest_diseases) TRƯỚC khi gọi AI
+        # 4. Tra cứu Kho dữ liệu Sâu bệnh, Hình ảnh & Video (pest_diseases) TRƯỚC khi gọi AI
         pest_disease_context = ""
         pre_matched_images: List[Dict[str, str]] = []
+        pre_matched_videos: List[Dict[str, Any]] = []
         img_requested = False
+        video_requested = False
 
         if intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"}:
-            pest_disease_context, pre_matched_images, img_requested = build_pest_disease_prompt_context(
+            pest_disease_context, pre_matched_images, pre_matched_videos, img_requested, video_requested = build_pest_disease_media_context(
                 request["question"],
                 recent_history_text,
             )
         elif intent == "FARM_QUERY":
             # Phòng hờ Router xếp câu hỏi tên sâu bệnh vào FARM_QUERY (kiểm tra trên RAM < 1ms)
             if search_pest_diseases(request["question"], min_score=70, limit=1):
-                pest_disease_context, pre_matched_images, img_requested = build_pest_disease_prompt_context(
+                pest_disease_context, pre_matched_images, pre_matched_videos, img_requested, video_requested = build_pest_disease_media_context(
                     request["question"],
                     recent_history_text,
                 )
@@ -863,25 +883,37 @@ async def chat_endpoint(payload: Any = Body(...)):
             follow_up_questions,
         )
 
-        # 8. Tổng hợp hình ảnh sâu bệnh minh họa
+        # 8. Tổng hợp hình ảnh & video sâu bệnh minh họa
         disease_images_data: List[Dict[str, str]] = list(pre_matched_images)
-        if not disease_images_data and intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"} and not img_requested:
+        disease_videos_data: List[Dict[str, Any]] = list(pre_matched_videos)
+        if intent in {"DISEASE_DIAGNOSIS", "DISEASE_IMAGE"} and (
+            (not disease_images_data and not img_requested)
+            or (not disease_videos_data and not video_requested)
+        ):
             # Trường hợp người dùng chỉ tả triệu chứng, và câu trả lời của AI mới chẩn đoán ra tên bệnh cụ thể
-            disease_images_data = fetch_disease_images(
+            post_images, post_videos = fetch_disease_media(
                 request["question"],
                 answer,
                 recent_history_text,
             )
+            if not disease_images_data and not img_requested:
+                disease_images_data = post_images
+            if not disease_videos_data and not video_requested:
+                disease_videos_data = post_videos
 
         disease_images = [
             DiseaseImage(name=item["name"], imageUrl=item["imageUrl"])
             for item in disease_images_data[:3]
         ]
+        disease_videos = [
+            DiseaseVideo(**item)
+            for item in disease_videos_data[:4]
+        ]
 
         # 9. Chuẩn hóa danh sách nguồn tài liệu tham khảo (chỉ trả về khi câu trả lời thực sự dựa trên kho tài liệu)
         candidate_sources = build_clean_sources(
             raw_source_files,
-            has_pest_disease_db=bool(pest_disease_context or disease_images),
+            has_pest_disease_db=bool(pest_disease_context or disease_images or disease_videos),
         )
         final_sources = (
             candidate_sources
@@ -896,6 +928,7 @@ async def chat_endpoint(payload: Any = Body(...)):
             follow_up_questions=follow_up_questions,
             follow_up_options=follow_up_options,
             images=disease_images,
+            videos=disease_videos,
         )
     except HTTPException:
         raise

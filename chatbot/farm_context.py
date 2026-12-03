@@ -647,6 +647,79 @@ def _extract_image_url(data: Dict[str, Any]) -> str:
     return ""
 
 
+def _safe_int(val: Any, fallback: int = 0) -> int:
+    try:
+        if isinstance(val, bool):
+            return fallback
+        if isinstance(val, (int, float)):
+            return int(round(val))
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return fallback
+
+
+def _extract_disease_videos(
+    data: Dict[str, Any],
+    disease_name: str,
+    fallback_thumb: str = "",
+) -> List[Dict[str, Any]]:
+    """Trích xuất danh sách video mô phỏng từ `videos[]` (ưu tiên sắp theo `order`) hoặc `videoUrl`."""
+    results: List[Dict[str, Any]] = []
+    seen_urls = set()
+    raw_videos = data.get("videos")
+
+    if isinstance(raw_videos, list):
+        sorted_items: List[Tuple[int, int, Dict[str, Any]]] = []
+        for idx, item in enumerate(raw_videos):
+            if not isinstance(item, dict):
+                continue
+            order = _safe_int(item.get("order"), idx)
+            sorted_items.append((order, idx, item))
+        sorted_items.sort(key=lambda pair: (pair[0], pair[1]))
+
+        for order, _, item in sorted_items:
+            url = (item.get("url") or item.get("videoUrl") or "").strip()
+            if not url.startswith("http") or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            title = str(item.get("title") or "").strip()
+            label = str(item.get("label") or "").strip()
+            caption = str(item.get("caption") or "").strip()
+            thumb = str(item.get("thumbnailUrl") or "").strip()
+            if not thumb.startswith("http"):
+                thumb = fallback_thumb
+            results.append({
+                "id": str(item.get("id") or "").strip(),
+                "diseaseName": disease_name,
+                "url": url,
+                "title": title or label or f"Video mô phỏng {disease_name}",
+                "label": label,
+                "caption": caption,
+                "thumbnailUrl": thumb,
+                "mimeType": str(item.get("mimeType") or "").strip(),
+                "durationSec": max(0, _safe_int(item.get("durationSec"), 0)),
+                "order": order,
+            })
+
+    if not results:
+        primary_url = str(data.get("videoUrl") or "").strip()
+        if primary_url.startswith("http"):
+            results.append({
+                "id": "primary",
+                "diseaseName": disease_name,
+                "url": primary_url,
+                "title": f"Video mô phỏng {disease_name}",
+                "label": "Mô phỏng thực tế",
+                "caption": "",
+                "thumbnailUrl": fallback_thumb,
+                "mimeType": "video/mp4",
+                "durationSec": 0,
+                "order": 0,
+            })
+
+    return results
+
+
 def _get_pest_diseases_records() -> List[Tuple[str, Dict[str, Any]]]:
     global _pest_diseases_cache, _pest_diseases_cache_ts
     now = time.time()
@@ -759,11 +832,47 @@ def is_image_request(question: str) -> bool:
     return False
 
 
+def is_video_request(question: str) -> bool:
+    norm = _normalize_search_text(question)
+    if not norm:
+        return False
+    padded = f" {norm} "
+    video_phrases = (
+        " video ",
+        " clip ",
+        " xem video ",
+        " cho video ",
+        " xin video ",
+        " co video ",
+        " gui video ",
+        " video benh ",
+        " video huong dan ",
+        " video mo phong ",
+        " clip benh ",
+        " xem clip ",
+    )
+    return any(phrase in padded for phrase in video_phrases)
+
+
+def is_media_request(question: str) -> bool:
+    return is_image_request(question) or is_video_request(question)
+
+
 def _has_anaphora_disease_ref(question: str) -> bool:
     padded = f" {_normalize_search_text(question)} "
     refs = (" benh do ", " benh nay ", " con do ", " sau do ", " loai nay ", " loai do ", " cua no ")
     return any(r in padded for r in refs) or _normalize_search_text(question) in {
-        "cho xem anh", "cho xem hinh", "co anh khong", "co hinh anh khong", "hinh anh", "xem anh"
+        "cho xem anh",
+        "cho xem hinh",
+        "co anh khong",
+        "co hinh anh khong",
+        "hinh anh",
+        "xem anh",
+        "cho xem video",
+        "co video khong",
+        "xem video",
+        "video",
+        "cho xem clip",
     }
 
 
@@ -904,11 +1013,18 @@ def search_pest_diseases(
             score += 5
 
         if score >= min_score:
+            disease_name = name or "Sâu bệnh hại"
+            image_url = _extract_image_url(data)
             scored_results.append({
                 "id": doc_id,
                 "score": score,
-                "name": name or "Hình ảnh sâu bệnh",
-                "imageUrl": _extract_image_url(data),
+                "name": disease_name,
+                "imageUrl": image_url,
+                "videos": _extract_disease_videos(
+                    data,
+                    disease_name=disease_name,
+                    fallback_thumb=image_url,
+                ),
                 "data": data,
             })
 
@@ -960,28 +1076,52 @@ def _format_pest_disease_card(item: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_pest_disease_prompt_context(
+def _collect_media_from_matches(
+    matches: List[Dict[str, Any]],
+    image_limit: int = 3,
+    video_limit: int = 4,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
+    matched_images: List[Dict[str, str]] = []
+    seen_img_urls = set()
+    matched_videos: List[Dict[str, Any]] = []
+    seen_vid_urls = set()
+
+    for item in matches:
+        image_url = item.get("imageUrl") or ""
+        if image_url and image_url not in seen_img_urls and len(matched_images) < image_limit:
+            seen_img_urls.add(image_url)
+            matched_images.append({
+                "name": item["name"],
+                "imageUrl": image_url,
+            })
+
+        for vid in item.get("videos") or []:
+            vid_url = vid.get("url") or ""
+            if vid_url and vid_url not in seen_vid_urls and len(matched_videos) < video_limit:
+                seen_vid_urls.add(vid_url)
+                matched_videos.append(vid)
+
+    return matched_images, matched_videos
+
+
+def build_pest_disease_media_context(
     question: str,
     history_text: str = "",
-) -> Tuple[str, List[Dict[str, str]], bool]:
+) -> Tuple[str, List[Dict[str, str]], List[Dict[str, Any]], bool, bool]:
     """
     Tra cứu kho pest_diseases TRƯỚC khi gọi LLM để:
     1. Cung cấp kiến thức triệu chứng/điều trị chuẩn từ Firestore cho AI.
-    2. Báo rõ cho AI biết ảnh bệnh nào ĐÃ ĐƯỢC ĐÍNH KÈM bên dưới tin nhắn (tránh AI tự chối không hiển thị được ảnh).
+    2. Báo rõ cho AI biết ảnh & video bệnh nào ĐÃ ĐƯỢC ĐÍNH KÈM bên dưới tin nhắn kèm tên bệnh.
     """
     img_req = is_image_request(question)
+    video_req = is_video_request(question)
+    media_req = img_req or video_req
 
     strong_matches = search_pest_diseases(question=question, history_text=history_text, limit=3, min_score=60)
-    if not strong_matches and history_text and (img_req or _has_anaphora_disease_ref(question)):
+    if not strong_matches and history_text and (media_req or _has_anaphora_disease_ref(question)):
         strong_matches = search_pest_diseases(question=history_text, limit=2, min_score=70)
 
-    pre_images: List[Dict[str, str]] = []
-    seen_urls = set()
-    for item in strong_matches:
-        url = item["imageUrl"]
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            pre_images.append({"name": item["name"], "imageUrl": url})
+    pre_images, pre_videos = _collect_media_from_matches(strong_matches)
 
     knowledge_matches = strong_matches
     if not knowledge_matches:
@@ -1007,16 +1147,41 @@ def build_pest_disease_prompt_context(
             "hãy báo lịch sự 'Hiện kho hình ảnh của Ea Agri chưa cập nhật ảnh chụp thực tế cho bệnh này' rồi mô tả ngắn gọn dấu hiệu nhận diện bằng mắt thường."
         )
 
-    return "\n\n".join(sections), pre_images, img_req
+    if pre_videos:
+        video_summary = ", ".join(
+            f"[{v['diseaseName']} - {v['title']}]" for v in pre_videos
+        )
+        sections.append(
+            f"[TRẠNG THÁI VIDEO]: Hệ thống ĐÃ TỰ ĐỘNG ĐÍNH KÈM {len(pre_videos)} video mô phỏng thực tế "
+            f"({video_summary}) hiển thị ngay bên dưới câu trả lời kèm tên bệnh. "
+            "TUYỆT ĐỐI KHÔNG nói 'không thể gửi video' hay 'không phát được video'; "
+            "hãy nêu đúng tên bệnh và mời bà con bấm vào thẻ video bên dưới để xem trực quan!"
+        )
+    elif video_req:
+        sections.append(
+            "[TRẠNG THÁI VIDEO]: Người dùng đang yêu cầu xem video, nhưng hiện Kho sâu bệnh của Ea Agri "
+            "chưa cập nhật video cho bệnh này. Hãy báo lịch sự 'Hiện kho dữ liệu của Ea Agri chưa có video mô phỏng cho bệnh này' "
+            "(nếu đã có ảnh đính kèm thì mời bà con xem ảnh thực tế bên dưới)."
+        )
+
+    return "\n\n".join(sections), pre_images, pre_videos, img_req, video_req
 
 
-def fetch_disease_images(
+def build_pest_disease_prompt_context(
+    question: str,
+    history_text: str = "",
+) -> Tuple[str, List[Dict[str, str]], bool]:
+    prompt_text, pre_images, _, img_req, _ = build_pest_disease_media_context(question, history_text)
+    return prompt_text, pre_images, img_req
+
+
+def fetch_disease_media(
     question: str,
     answer: str = "",
     history_text: str = "",
-) -> List[Dict[str, str]]:
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
     """
-    Truy vấn kho 'pest_diseases' (có cache RAM + hỗ trợ không dấu) để lấy hình ảnh bệnh minh họa
+    Truy vấn kho 'pest_diseases' (có cache RAM + hỗ trợ không dấu) để lấy ảnh và video minh họa
     khớp chính xác với bệnh trong câu hỏi hoặc chẩn đoán của AI.
     """
     try:
@@ -1027,25 +1192,30 @@ def fetch_disease_images(
             limit=3,
             min_score=60,
         )
-        if not matches and history_text and (is_image_request(question) or _has_anaphora_disease_ref(question)):
+        if not matches and history_text and (is_media_request(question) or _has_anaphora_disease_ref(question)):
             matches = search_pest_diseases(question=history_text, limit=2, min_score=70)
 
-        matched_images: List[Dict[str, str]] = []
-        seen_urls = set()
-        for item in matches:
-            image_url = item["imageUrl"]
-            if image_url and image_url not in seen_urls:
-                seen_urls.add(image_url)
-                matched_images.append({
-                    "name": item["name"],
-                    "imageUrl": image_url,
-                })
-                if len(matched_images) >= 3:
-                    break
-
-        return matched_images
+        return _collect_media_from_matches(matches)
     except Exception as exc:
-        print(f"[farm_context] Lỗi khi truy vấn pest_diseases: {exc}")
-        return []
+        print(f"[farm_context] Lỗi khi truy vấn media pest_diseases: {exc}")
+        return [], []
+
+
+def fetch_disease_images(
+    question: str,
+    answer: str = "",
+    history_text: str = "",
+) -> List[Dict[str, str]]:
+    images, _ = fetch_disease_media(question=question, answer=answer, history_text=history_text)
+    return images
+
+
+def fetch_disease_videos(
+    question: str,
+    answer: str = "",
+    history_text: str = "",
+) -> List[Dict[str, Any]]:
+    _, videos = fetch_disease_media(question=question, answer=answer, history_text=history_text)
+    return videos
 
 
