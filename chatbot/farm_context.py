@@ -21,7 +21,7 @@ DEFAULT_DIARY_LIMIT = int(os.getenv("FARM_DIARY_LIMIT", "24"))
 DIARY_CONTEXT_LIMIT = int(os.getenv("FARM_DIARY_CONTEXT_LIMIT", "8"))
 MAX_CONTEXT_CHARS = int(os.getenv("FARM_CONTEXT_MAX_CHARS", "4200"))
 
-PEST_DISEASES_CACHE_TTL = int(os.getenv("PEST_DISEASES_CACHE_TTL", "300"))
+PEST_DISEASES_CACHE_TTL = int(os.getenv("PEST_DISEASES_CACHE_TTL", "30"))
 
 _firestore_client = None
 _firestore_error_logged = False
@@ -720,10 +720,14 @@ def _extract_disease_videos(
     return results
 
 
-def _get_pest_diseases_records() -> List[Tuple[str, Dict[str, Any]]]:
+def _get_pest_diseases_records(force_refresh: bool = False) -> List[Tuple[str, Dict[str, Any]]]:
     global _pest_diseases_cache, _pest_diseases_cache_ts
     now = time.time()
-    if _pest_diseases_cache and (now - _pest_diseases_cache_ts) < PEST_DISEASES_CACHE_TTL:
+    if (
+        not force_refresh
+        and _pest_diseases_cache
+        and (now - _pest_diseases_cache_ts) < PEST_DISEASES_CACHE_TTL
+    ):
         return _pest_diseases_cache
 
     db = get_firestore_client()
@@ -1122,6 +1126,14 @@ def build_pest_disease_media_context(
         strong_matches = search_pest_diseases(question=history_text, limit=2, min_score=70)
 
     pre_images, pre_videos = _collect_media_from_matches(strong_matches)
+
+    # Nếu người dùng hỏi ảnh/video mà cache hiện tại chưa có (vd: Admin vừa bấm Lưu trên web), tự làm mới cache Firestore ngay
+    if ((img_req and not pre_images) or (video_req and not pre_videos)) and (time.time() - _pest_diseases_cache_ts) > 5:
+        _get_pest_diseases_records(force_refresh=True)
+        strong_matches = search_pest_diseases(question=question, history_text=history_text, limit=3, min_score=60)
+        if not strong_matches and history_text and (media_req or _has_anaphora_disease_ref(question)):
+            strong_matches = search_pest_diseases(question=history_text, limit=2, min_score=70)
+        pre_images, pre_videos = _collect_media_from_matches(strong_matches)
 
     knowledge_matches = strong_matches
     if not knowledge_matches:

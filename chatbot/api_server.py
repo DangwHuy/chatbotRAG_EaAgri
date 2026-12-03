@@ -162,13 +162,20 @@ def extract_text(value: Any) -> str:
         return str(value).strip()
     if isinstance(value, list):
         parts = [extract_text(item) for item in value]
-        return " ".join(part for part in parts if part).strip()
+        return "\n".join(part for part in parts if part).strip()
     if isinstance(value, dict):
+        block_type = str(value.get("type") or "").lower().strip()
+        if block_type in {"thinking", "reasoning", "thought", "signature"}:
+            return ""
         for key in ("text", "content", "message", "answer", "value", "input", "query", "prompt"):
-            text = extract_text(value.get(key))
-            if text:
-                return text
-        return extract_text(value.get("parts"))
+            if key in value:
+                text = extract_text(value.get(key))
+                if text:
+                    return text
+        if "parts" in value:
+            return extract_text(value.get("parts"))
+        if block_type:
+            return ""
     return str(value).strip()
 
 
@@ -240,8 +247,9 @@ def _clean_follow_up_question(line: str) -> str:
     return question
 
 
-def extract_follow_up_questions(answer: str, limit: int = 3) -> List[str]:
-    lines = answer.splitlines()
+def extract_follow_up_questions(answer: Any, limit: int = 3) -> List[str]:
+    answer_text = extract_text(answer)
+    lines = answer_text.splitlines()
     questions = []
     in_follow_up_section = False
 
@@ -267,7 +275,7 @@ def extract_follow_up_questions(answer: str, limit: int = 3) -> List[str]:
     if questions:
         return questions[:limit]
 
-    for match in re.findall(r"([^?\n]{8,}\?(?:\s*\[[^\]]+\]|\s*\([^\)]+\))?)", answer):
+    for match in re.findall(r"([^?\n]{8,}\?(?:\s*\[[^\]]+\]|\s*\([^\)]+\))?)", answer_text):
         question = _clean_follow_up_question(match)
         if question and question not in questions:
             questions.append(question)
@@ -740,13 +748,14 @@ Câu hỏi của người dùng: "{question}"
 Kết quả phân loại (chỉ xuất tên nhóm):"""
     try:
         response = llm.invoke([SystemMessage(content="Chỉ trả về tên nhóm."), HumanMessage(content=prompt)])
-        intent = response.content.strip().upper()
+        intent = extract_text(response.content).strip().upper()
         if "DISEASE_DIAGNOSIS" in intent: return "DISEASE_DIAGNOSIS"
         if "DISEASE_IMAGE" in intent: return "DISEASE_IMAGE"
         if "FARM_INFO" in intent: return "FARM_INFO"
         if "FARM_QUERY" in intent: return "FARM_QUERY"
         return "GREETING_OR_GENERAL"
-    except:
+    except Exception as e:
+        print(f"[Router] Fallback intent error: {e}")
         return "DISEASE_DIAGNOSIS"  # Fallback an toàn
 
 @app.on_event("startup")
@@ -788,11 +797,13 @@ async def chat_endpoint(payload: Any = Body(...)):
         docs = []
         retrieval_query = ""
         analysis_query = request["question"].strip().lower()
-        recent_history_text = " - ".join(
+        recent_history_items = [
             msg.get("content", "").strip()
-            for msg in request["history"][-2:]
+            for msg in request["history"][-6:]
             if msg.get("content", "").strip()
-        )
+            and not msg.get("content", "").strip().startswith(("❌", "😔"))
+        ]
+        recent_history_text = " - ".join(recent_history_items[-4:])
 
         # 2. Xử lý tài liệu tham khảo (nếu không phải chào hỏi hoặc chỉ hỏi thông tin danh sách vườn)
         if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"}:
@@ -876,10 +887,11 @@ async def chat_endpoint(payload: Any = Body(...)):
         
         # 7. Trả lời
         response = selected_llm.invoke(messages)
-        follow_up_questions = extract_follow_up_questions(response.content)
+        raw_answer = extract_text(response.content)
+        follow_up_questions = extract_follow_up_questions(raw_answer)
         follow_up_options = build_follow_up_options(follow_up_questions)
         answer = finalize_answer(
-            response.content,
+            raw_answer,
             follow_up_questions,
         )
 
