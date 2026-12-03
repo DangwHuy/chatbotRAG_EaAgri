@@ -793,10 +793,7 @@ async def chat_endpoint(payload: Any = Body(...)):
         router_llm = llms.get("gemini", selected_llm)
         intent = analyze_user_intent(request["question"], request["history"], router_llm)
         print(f"[Router] User Intent: {intent}")
-        
-        docs = []
-        retrieval_query = ""
-        analysis_query = request["question"].strip().lower()
+
         recent_history_items = [
             msg.get("content", "").strip()
             for msg in request["history"][-6:]
@@ -805,34 +802,7 @@ async def chat_endpoint(payload: Any = Body(...)):
         ]
         recent_history_text = " - ".join(recent_history_items[-4:])
 
-        # 2. Xử lý tài liệu tham khảo (nếu không phải chào hỏi hoặc chỉ hỏi thông tin danh sách vườn)
-        if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"}:
-            retrieval_query = build_retrieval_query(request["question"], request["history"])
-            docs = selected_retriever.invoke(retrieval_query)
-            analysis_query = build_analysis_query(request["question"], request["history"])
-        elif intent == "FARM_INFO":
-            analysis_query = build_analysis_query(request["question"], request["history"])
-
-        # 3. Xử lý nguồn tham khảo (giữ thứ tự ưu tiên độ liên quan từ Retriever)
-        context_parts = []
-        raw_source_files: List[str] = []
-        seen_raw_sources = set()
-        for doc in docs:
-            source_file = os.path.basename(doc.metadata.get("source", "Tài liệu ẩn"))
-            if source_file not in seen_raw_sources:
-                seen_raw_sources.add(source_file)
-                raw_source_files.append(source_file)
-            context_parts.append(f"[Nguồn: {source_file}]\n{doc.page_content}")
-            
-        context = "\n\n".join(context_parts)
-        if retrieval_query:
-            print(
-                "[rag] "
-                f"query='{retrieval_query[:160]}' "
-                f"sources={raw_source_files}"
-            )
-
-        # 4. Tra cứu Kho dữ liệu Sâu bệnh, Hình ảnh & Video (pest_diseases) TRƯỚC khi gọi AI
+        # 2. Tra cứu Kho dữ liệu Sâu bệnh, Hình ảnh & Video (pest_diseases trên RAM < 1ms) TRƯỚC khi nhúng PDF RAG
         pest_disease_context = ""
         pre_matched_images: List[Dict[str, str]] = []
         pre_matched_videos: List[Dict[str, Any]] = []
@@ -851,6 +821,45 @@ async def chat_endpoint(payload: Any = Body(...)):
                     request["question"],
                     recent_history_text,
                 )
+
+        # 3. Xử lý tài liệu PDF tham khảo (bỏ qua bước nhúng chậm nếu user chỉ xin xem ảnh/video và kho Ea Agri đã khớp sẵn)
+        docs = []
+        retrieval_query = ""
+        analysis_query = request["question"].strip().lower()
+        fast_media_hit = (
+            intent == "DISEASE_IMAGE"
+            and is_media_request(request["question"])
+            and len(request["question"].split()) <= 6
+            and bool(pre_matched_images or pre_matched_videos)
+        )
+
+        if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"} and not fast_media_hit:
+            retrieval_query = build_retrieval_query(request["question"], request["history"])
+            docs = selected_retriever.invoke(retrieval_query)
+            analysis_query = build_analysis_query(request["question"], request["history"])
+        elif intent == "FARM_INFO":
+            analysis_query = build_analysis_query(request["question"], request["history"])
+
+        # 4. Xử lý nguồn tham khảo (giữ thứ tự ưu tiên độ liên quan từ Retriever)
+        context_parts = []
+        raw_source_files: List[str] = []
+        seen_raw_sources = set()
+        for doc in docs:
+            source_file = os.path.basename(doc.metadata.get("source", "Tài liệu ẩn"))
+            if source_file not in seen_raw_sources:
+                seen_raw_sources.add(source_file)
+                raw_source_files.append(source_file)
+            context_parts.append(f"[Nguồn: {source_file}]\n{doc.page_content}")
+            
+        context = "\n\n".join(context_parts)
+        if retrieval_query:
+            print(
+                "[rag] "
+                f"query='{retrieval_query[:160]}' "
+                f"sources={raw_source_files}"
+            )
+        elif fast_media_hit:
+            print("[rag] Fast media hit from pest_diseases RAM cache, skipped heavy PDF embedding.")
 
         # 5. Lấy nhật ký vườn (Chỉ khi chẩn đoán bệnh thực tế cho vườn hoặc hỏi thông tin vườn)
         farm_context = ""

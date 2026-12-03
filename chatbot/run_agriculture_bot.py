@@ -119,10 +119,10 @@ def initialize_rag():
 
     print(f"Vectorstore đã sẵn sàng với tổng cộng {vectorstore._collection.count()} chunks")
 
-    # Lấy nhiều đoạn hơn một chút để giảm trường hợp tài liệu có nhưng retriever trả thiếu ngữ cảnh.
+    # Tối ưu tốc độ phản hồi: giữ k=3 (tiêu chuẩn) và k=4 (chuyên sâu) để giảm độ trễ LLM nhưng vẫn đủ ngữ cảnh.
     retrievers = {
-        "standard": vectorstore.as_retriever(search_kwargs={"k": 4}),
-        "expert": vectorstore.as_retriever(search_kwargs={"k": 6}),
+        "standard": vectorstore.as_retriever(search_kwargs={"k": 3}),
+        "expert": vectorstore.as_retriever(search_kwargs={"k": 4}),
     }
     # Bỏ max_tokens để AI không bị ngắt câu giữa chừng
     llms = {
