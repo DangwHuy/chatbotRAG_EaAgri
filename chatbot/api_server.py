@@ -897,7 +897,11 @@ async def chat_endpoint(payload: Any = Body(...)):
         # 7. Trả lời
         response = selected_llm.invoke(messages)
         raw_answer = extract_text(response.content)
-        follow_up_questions = extract_follow_up_questions(raw_answer)
+        follow_up_questions = (
+            []
+            if intent == "GREETING_OR_GENERAL"
+            else extract_follow_up_questions(raw_answer)
+        )
         follow_up_options = build_follow_up_options(follow_up_questions)
         answer = finalize_answer(
             raw_answer,
