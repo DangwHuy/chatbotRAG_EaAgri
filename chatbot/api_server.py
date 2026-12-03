@@ -121,6 +121,8 @@ class ChatResponse(BaseModel):
     follow_up_options: List[FollowUpOption] = []
     images: List[DiseaseImage] = []
     videos: List[DiseaseVideo] = []
+    processed_images: List[str] = []
+    yolo_detections: List[Dict[str, Any]] = []
 
 
 class FarmContextDebugResponse(BaseModel):
@@ -959,6 +961,290 @@ async def chat_endpoint(payload: Any = Body(...)):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+import base64 as _vision_base64
+import json as _vision_json
+import requests as _vision_requests
+from concurrent.futures import ThreadPoolExecutor as _VisionExecutor
+from fastapi import UploadFile, File, Form
+from langchain_core.messages import (
+    SystemMessage as _VisionSystemMessage,
+    HumanMessage as _VisionHumanMessage,
+)
+
+
+def _detect_image_mime(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _call_yolo_predict(image_items: list, timeout_sec: float = 3.5) -> Dict[str, Any]:
+    """Gọi dịch vụ YOLO nội bộ (Port 8001) với fail-open để không chặn Vision LLM."""
+    empty_res: Dict[str, Any] = {
+        "status": "",
+        "diseases": [],
+        "advice": [],
+        "processed_images": [],
+    }
+    if not image_items:
+        return empty_res
+
+    yolo_url = os.getenv("YOLO_PREDICT_URL", "http://127.0.0.1:8001/predict")
+    try:
+        files_payload = [
+            ("file", (fname or f"image_{idx}.jpg", raw, mime))
+            for idx, (fname, raw, mime) in enumerate(image_items)
+        ]
+        resp = _vision_requests.post(
+            yolo_url,
+            files=files_payload,
+            data={"crop_type": "Sầu riêng"},
+            timeout=timeout_sec,
+        )
+        if resp.status_code != 200:
+            print(f"[YOLO] HTTP {resp.status_code} từ {yolo_url}")
+            return empty_res
+
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, dict):
+            return empty_res
+
+        processed = (
+            data.get("images_processed")
+            or data.get("processed_images")
+            or ([data["image_processed"]] if data.get("image_processed") else [])
+        )
+        if not isinstance(processed, list):
+            processed = []
+
+        diseases = data.get("diseases") or []
+        if not isinstance(diseases, list):
+            diseases = []
+
+        advice = data.get("advice") or []
+        if not isinstance(advice, list):
+            advice = []
+
+        return {
+            "status": str(data.get("status") or "").strip(),
+            "diseases": diseases,
+            "advice": advice,
+            "processed_images": [str(p) for p in processed if p],
+        }
+    except Exception as e:
+        print(f"[YOLO] Bỏ qua lỗi/timeout gọi {yolo_url}: {e}")
+        return empty_res
+
+
+def _dedupe_media_dicts(items: list, key_field: str) -> list:
+    seen = set()
+    result = []
+    for item in items:
+        key = item.get(key_field) if isinstance(item, dict) else getattr(item, key_field, None)
+        if key and key not in seen:
+            seen.add(key)
+            result.append(item)
+    return result
+
+
+@app.post("/api/chat-with-images", response_model=ChatResponse, dependencies=[Depends(verify_security)])
+async def chat_with_images_endpoint(
+    files: List[UploadFile] = File(...),
+    question: str = Form(""),
+    history: str = Form("[]"),
+    model_provider: str = Form("gemini"),
+    user_id: Optional[str] = Form(None),
+    userId: Optional[str] = Form(None),
+):
+    raw_images = []
+    for f in (files or [])[:5]:
+        content = await f.read()
+        if content:
+            mime = _detect_image_mime(content)
+            raw_images.append((f.filename or "leaf.jpg", content, mime))
+
+    if not raw_images:
+        raise HTTPException(status_code=400, detail="Vui lòng gửi ít nhất 1 hình ảnh hợp lệ.")
+
+    data_urls = [
+        f"data:{mime};base64,{_vision_base64.b64encode(raw).decode('utf-8')}"
+        for _, raw, mime in raw_images
+    ]
+
+    effective_question = (question or "").strip() or (
+        "Kiểm tra giúp tôi cây trong ảnh đang bị vấn đề gì và hướng dẫn cách xử lý?"
+    )
+    uid = (userId or user_id or "").strip() or None
+
+    # Parse lịch sử hội thoại an toàn
+    history_items = []
+    try:
+        parsed_hist = _vision_json.loads(history) if history else []
+        if isinstance(parsed_hist, list):
+            history_items = parsed_hist[-6:]
+    except Exception:
+        history_items = []
+
+    history_lines = []
+    for h in history_items:
+        if isinstance(h, dict):
+            role_label = "Bà con" if h.get("role") == "user" else "Ea AI"
+            text_val = str(h.get("content") or h.get("text") or "").strip()
+            if text_val:
+                history_lines.append(f"{role_label}: {text_val[:220]}")
+    history_text = "\n".join(history_lines)
+
+    # T = 0: Chạy SONG SONG YOLO nội bộ (Port 8001) + Đọc Nhật ký nông hộ trên Firestore
+    def _safe_farm_ctx() -> str:
+        if not uid:
+            return ""
+        try:
+            return get_farm_context(uid, effective_question) or ""
+        except Exception as exc:
+            print(f"[ChatWithImages] Lỗi get_farm_context: {exc}")
+            return ""
+
+    with _VisionExecutor(max_workers=2) as executor:
+        yolo_future = executor.submit(_call_yolo_predict, raw_images, 3.5)
+        farm_future = executor.submit(_safe_farm_ctx)
+        yolo_res = yolo_future.result()
+        farm_context_text = farm_future.result()
+
+    yolo_diseases = [
+        d for d in (yolo_res.get("diseases") or [])
+        if isinstance(d, dict) and str(d.get("name") or "").strip()
+    ]
+    detected_names = [str(d.get("name")).strip() for d in yolo_diseases]
+    yolo_hint_lines = []
+    if yolo_res.get("status"):
+        yolo_hint_lines.append(f"- Trạng thái YOLO: {yolo_res['status']}")
+    for d in yolo_diseases:
+        conf = d.get("confidence", "")
+        conf_str = f" (độ tin cậy {conf})" if conf != "" else ""
+        yolo_hint_lines.append(f"- Phát hiện: {d.get('name')}{conf_str}")
+    for adv in (yolo_res.get("advice") or [])[:4]:
+        yolo_hint_lines.append(f"- Gợi ý sơ bộ: {adv}")
+    yolo_hint_text = (
+        "\n".join(yolo_hint_lines)
+        if yolo_hint_lines
+        else "Không phát hiện 5 bệnh sầu riêng trong tập huấn luyện YOLO nội bộ."
+    )
+
+    # Tra nhanh kho sâu bệnh trong RAM (< 1ms) + truy xuất nhanh tài liệu PDF nội bộ
+    lookup_query = f"{effective_question} {' '.join(detected_names)}".strip()
+    pest_prompt_text, pre_images, pre_videos, _, _ = build_pest_disease_media_context(
+        lookup_query, history_text
+    )
+
+    rag_snippets = []
+    raw_source_files: List[str] = []
+    try:
+        active_retriever = retrievers.get("standard") or retrievers.get("expert")
+        if active_retriever is not None:
+            docs = active_retriever.invoke(lookup_query)[:2]
+            for doc in docs:
+                meta = getattr(doc, "metadata", {}) or {}
+                src_raw = str(meta.get("source") or "").strip()
+                if src_raw:
+                    raw_source_files.append(src_raw)
+                snippet = str(getattr(doc, "page_content", "") or "").strip()
+                if snippet:
+                    rag_snippets.append(snippet[:650])
+    except Exception as rag_exc:
+        print(f"[ChatWithImages] Bỏ qua lỗi RAG PDF: {rag_exc}")
+
+    rag_context_text = "\n\n".join(rag_snippets) if rag_snippets else "(Chưa có trích đoạn PDF khớp trực tiếp.)"
+
+    # Chọn LLM Vision (Gemini / DeepSeek Vision)
+    provider_key = "deepseek" if str(model_provider).lower() == "deepseek" else "gemini"
+    selected_llm = llms.get(provider_key) or llms.get("gemini") or llms.get("deepseek")
+    if selected_llm is None:
+        raise HTTPException(status_code=503, detail="Mô hình AI hiện chưa sẵn sàng.")
+
+    system_prompt = (
+        "Bạn là Trợ lý Nông nghiệp Ea AI chuyên tư vấn sâu bệnh cây trồng (sầu riêng, cà phê, hồ tiêu...) "
+        "bằng tiếng Việt thân thiện, dễ hiểu, súc tích cho bà con nông dân.\n\n"
+        "QUY TẮC CHẨN ĐOÁN ẢNH KẾT HỢP (BẮT BUỘC):\n"
+        "1. Hệ thống có mô hình khoanh vùng nội bộ chỉ nhận diện được 5 bệnh phổ biến trên sầu riêng. "
+        "Bạn PHẢI quan sát trực tiếp hình ảnh bà con gửi để tự kiểm chứng:\n"
+        "   - Nếu kết quả gợi ý nội bộ khớp với dấu hiệu bạn thấy trên ảnh -> khẳng định rõ và giải thích triệu chứng cụ thể trên ảnh.\n"
+        "   - Nếu gợi ý nội bộ báo 'Khỏe mạnh' hoặc trống NHƯNG trên ảnh bạn nhìn thấy rõ bệnh khác (như thán thư, đốm rong, thối trái, rầy, nhện đỏ...), "
+        "thiếu dinh dưỡng, cháy phân, hoặc cây trồng khác -> BẮT BUỘC chẩn đoán thẳng dựa theo hình ảnh thực tế, không bị rập khuôn.\n"
+        "   - Nếu ảnh quá mờ, ngược sáng, chụp quá xa hoặc không phải ảnh cây trồng -> nói nhẹ nhàng và hướng dẫn bà con chụp lại cận cảnh vùng lá/thân/trái bị bệnh.\n"
+        "2. Trình bày gọn, rõ ràng theo 3 mục ngắn:\n"
+        "   🔍 **Chẩn đoán trên ảnh:** (Tên bệnh/sâu hại hoặc tình trạng + dấu hiệu thấy rõ trên ảnh)\n"
+        "   💊 **Cách xử lý khuyến nghị:** (Vệ sinh vườn/cắt tỉa + hoạt chất hoặc cách chăm sóc thực tế; đối chiếu Nhật ký nông hộ bên dưới để nhắc tránh phun trùng hoạt chất hoặc lưu ý thời gian cách ly)\n"
+        "   🛡️ **Phòng ngừa & Lưu ý:** (1-2 ý ngắn gọn)\n"
+        "3. KHÔNG nhắc từ 'RAG', 'YOLO' hay thuật ngữ kỹ thuật rườm rà với bà con (hãy gọi là 'kho dữ liệu của Ea Agri'). "
+        "KHÔNG tự ý nói hệ thống chưa có video hoặc ảnh minh họa; hệ thống sẽ tự đính kèm nếu có.\n"
+        "4. Không chào hỏi dài dòng.\n\n"
+        f"[GỢI Ý KHOANH VÙNG NỘI BỘ]\n{yolo_hint_text}\n\n"
+        f"[KHO DỮ LIỆU SÂU BỆNH EA AGRI]\n{pest_prompt_text or '(Chưa có mục khớp trực tiếp)'}\n\n"
+        f"[NHẬT KÝ NÔNG HỘ CỦA NGƯỜI DÙNG]\n{farm_context_text or '(Người dùng chưa có nhật ký hoặc chưa đăng nhập)'}\n\n"
+        f"[TÀI LIỆU KỸ THUẬT NỘI BỘ]\n{rag_context_text}"
+    )
+
+    user_prompt_text = effective_question
+    if history_text:
+        user_prompt_text = f"Ngữ cảnh trao đổi trước đó:\n{history_text}\n\nCâu hỏi / yêu cầu hiện tại: {effective_question}"
+
+    human_content = [{"type": "text", "text": user_prompt_text}] + [
+        {"type": "image_url", "image_url": {"url": url}} for url in data_urls
+    ]
+
+    try:
+        ai_response = selected_llm.invoke([
+            _VisionSystemMessage(content=system_prompt),
+            _VisionHumanMessage(content=human_content),
+        ])
+        answer_text = extract_text(getattr(ai_response, "content", "")).strip()
+        if not answer_text:
+            answer_text = "Ea AI đã xem ảnh nhưng chưa đọc được rõ triệu chứng. Bà con vui lòng chụp cận cảnh hơn giúp Ea AI nhé!"
+    except Exception as llm_exc:
+        print(f"[ChatWithImages] Lỗi Vision LLM ({provider_key}): {llm_exc}")
+        raise HTTPException(status_code=502, detail=f"Lỗi phân tích ảnh AI: {str(llm_exc)}")
+
+    # Tra cứu hậu kiểm media từ pest_diseases dựa trên câu trả lời của Vision LLM
+    post_images, post_videos = fetch_disease_media(lookup_query, answer_text, history_text)
+    merged_images = _dedupe_media_dicts(list(pre_images or []) + list(post_images or []), "imageUrl")
+    merged_videos = _dedupe_media_dicts(list(pre_videos or []) + list(post_videos or []), "url")
+
+    disease_images = [
+        DiseaseImage(name=item["name"], imageUrl=item["imageUrl"])
+        for item in merged_images[:3]
+        if item.get("imageUrl")
+    ]
+    disease_videos = [
+        DiseaseVideo(**item)
+        for item in merged_videos[:4]
+        if item.get("url")
+    ]
+
+    candidate_sources = build_clean_sources(
+        raw_source_files,
+        has_pest_disease_db=bool(pest_prompt_text or disease_images or disease_videos),
+    )
+    final_sources = (
+        candidate_sources
+        if should_append_sources(answer_text, candidate_sources, effective_question)
+        else []
+    )
+
+    return ChatResponse(
+        answer=answer_text,
+        sources=final_sources,
+        needs_follow_up=False,
+        follow_up_questions=[],
+        follow_up_options=[],
+        images=disease_images,
+        videos=disease_videos,
+        processed_images=yolo_res.get("processed_images", []),
+        yolo_detections=yolo_diseases,
+    )
 
 
 @app.get("/api/debug/farm-context", response_model=FarmContextDebugResponse, dependencies=[Depends(verify_security)])

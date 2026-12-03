@@ -21,6 +21,7 @@ os.environ['GOOGLE_API_KEY'] = os.getenv('GOOGLE_API_KEY', '')
 # Config
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_VISION_MODEL = os.getenv("DEEPSEEK_VISION_MODEL", "deepseek-flash")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 db_name = "vector_db_agri_gemini"
 
@@ -35,6 +36,16 @@ class DeepSeekChat:
         if not self.api_key:
             raise ValueError("Chua co DEEPSEEK_API_KEY trong file .env")
 
+    @staticmethod
+    def _message_has_images(message) -> bool:
+        content = getattr(message, "content", None)
+        if not isinstance(content, list):
+            return False
+        return any(
+            isinstance(part, dict) and part.get("type") in ("image_url", "image")
+            for part in content
+        )
+
     def _convert_message(self, message):
         message_type = message.__class__.__name__
         if message_type == "SystemMessage":
@@ -44,25 +55,58 @@ class DeepSeekChat:
         else:
             role = "user"
 
-        return {"role": role, "content": message.content}
+        content = message.content
+        if isinstance(content, list):
+            normalized = []
+            for part in content:
+                if isinstance(part, dict):
+                    normalized.append(dict(part))
+                elif isinstance(part, str):
+                    normalized.append({"type": "text", "text": part})
+                else:
+                    normalized.append({"type": "text", "text": str(part)})
+            content = normalized
+
+        return {"role": role, "content": content}
 
     def invoke(self, messages):
-        response = requests.post(
-            f"{self.base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": self.model,
-                "temperature": self.temperature,
-                "messages": [self._convert_message(message) for message in messages],
-            },
-            timeout=60,
-        )
-        response.raise_for_status()
-        data = response.json()
-        return SimpleNamespace(content=data["choices"][0]["message"]["content"])
+        has_images = any(self._message_has_images(m) for m in messages)
+        payload_messages = [self._convert_message(message) for message in messages]
+
+        candidate_models = [self.model]
+        if has_images:
+            candidate_models = []
+            for m_name in (
+                DEEPSEEK_VISION_MODEL,
+                "deepseek-flash",
+                "deepseek-v4-flash-vision-exp",
+            ):
+                if m_name and m_name not in candidate_models:
+                    candidate_models.append(m_name)
+
+        last_response = None
+        for idx, model_name in enumerate(candidate_models):
+            response = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_name,
+                    "temperature": self.temperature,
+                    "messages": payload_messages,
+                },
+                timeout=75 if has_images else 60,
+            )
+            last_response = response
+            if response.status_code in (400, 404) and idx + 1 < len(candidate_models):
+                continue
+            response.raise_for_status()
+            data = response.json()
+            return SimpleNamespace(content=data["choices"][0]["message"]["content"])
+
+        last_response.raise_for_status()
 
 def initialize_rag():
     embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
