@@ -63,7 +63,19 @@ FIELD_LABELS = {
     "name": "Tên vườn",
     "area": "Diện tích (ha)",
     "certifications": "Chứng nhận",
+    # Trường chuẩn hóa của nhật ký (app ghi song song với extra1/extra2).
+    "activityType": "Loại hoạt động",
+    "inputProduct": "Thuốc/phân sử dụng",
+    "target": "Đối tượng sâu bệnh",
+    "phiDays": "Thời gian cách ly (ngày)",
+    "source": "Nguồn ghi",
+    # Màn "Vườn của tôi": vườn chia lô, vụ mùa.
+    "zones": "Các lô trong vườn",
+    "currentSeasonStartDate": "Ngày bắt đầu vụ",
 }
+
+# Mã nội bộ (id lô, id cây) không có nghĩa với người hỏi; tên lô đã nằm ở "plot"/"zones".
+HIDDEN_KEYS = {"zoneIds", "treeIds"}
 
 ADDRESS_PRIORITY = [
     "name",
@@ -94,6 +106,9 @@ DIARY_PRIORITY = [
     "note",
     "notes",
     "fertilizer",
+    "inputProduct",
+    "target",
+    "phiDays",
     "dose",
     "dosage",
     "quantity",
@@ -455,6 +470,11 @@ def _ordered_items(data: Dict[str, Any], priority: List[str]) -> List[Tuple[str,
 def _format_document(data: Dict[str, Any], priority: List[str]) -> str:
     fields = []
     for key, value in _ordered_items(data, priority):
+        if key in HIDDEN_KEYS:
+            continue
+        if key == "zones" and isinstance(value, list):
+            # [{id, name, colorIndex}] -> "Lô A, Lô B"
+            value = [z.get("name", "") for z in value if isinstance(z, dict) and z.get("name")]
         value_text = _format_value(value)
         if value_text:
             fields.append(f"{_format_key(str(key))}: {value_text}")

@@ -799,6 +799,20 @@ async def startup_event():
     print(f"✅ Đã nạp {len(pest_records)} hồ sơ sâu bệnh ({video_total} video) từ Firestore vào bộ nhớ đệm.")
     print("✅ Hệ thống AI đã sẵn sàng phục vụ App của bạn!")
 
+def _dedupe_retrieved_docs(docs: list) -> list:
+    """Loại bỏ các chunk có nội dung văn bản trùng lặp để không lãng phí slot ngữ cảnh."""
+    unique_docs = []
+    seen_texts = set()
+    for doc in docs or []:
+        raw_text = str(getattr(doc, "page_content", "") or "")
+        norm_text = " ".join(raw_text.split())
+        if not norm_text or norm_text in seen_texts:
+            continue
+        seen_texts.add(norm_text)
+        unique_docs.append(doc)
+    return unique_docs
+
+
 def _iter_llm_stream_chunks(selected_llm: Any, messages: list):
     """Yield text deltas từ Gemini/DeepSeek `.stream()`, tự fallback `.invoke()` nếu cần."""
     if hasattr(selected_llm, "stream"):
@@ -871,7 +885,7 @@ def _prepare_text_chat_state(payload: Any) -> Dict[str, Any]:
 
     if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"} and not fast_media_hit:
         retrieval_query = build_retrieval_query(request["question"], request["history"])
-        docs = selected_retriever.invoke(retrieval_query)
+        docs = _dedupe_retrieved_docs(selected_retriever.invoke(retrieval_query))
         analysis_query = build_analysis_query(request["question"], request["history"])
     elif intent == "FARM_INFO":
         analysis_query = build_analysis_query(request["question"], request["history"])
@@ -1215,29 +1229,35 @@ def _prepare_image_chat_state(
         lookup_query, history_text
     )
 
-    rag_snippets = []
-    raw_source_files: List[str] = []
-    try:
-        active_retriever = retrievers.get("standard") or retrievers.get("expert")
-        if active_retriever is not None:
-            docs = active_retriever.invoke(lookup_query)[:2]
-            for doc in docs:
-                meta = getattr(doc, "metadata", {}) or {}
-                src_raw = str(meta.get("source") or "").strip()
-                if src_raw:
-                    raw_source_files.append(src_raw)
-                snippet = str(getattr(doc, "page_content", "") or "").strip()
-                if snippet:
-                    rag_snippets.append(snippet[:650])
-    except Exception as rag_exc:
-        print(f"[ChatWithImages] Bỏ qua lỗi RAG PDF: {rag_exc}")
-
-    rag_context_text = "\n\n".join(rag_snippets) if rag_snippets else "(Chưa có trích đoạn PDF khớp trực tiếp.)"
-
     provider_key = "deepseek" if str(model_provider).lower() == "deepseek" else "gemini"
     selected_llm = llms.get(provider_key) or llms.get("gemini") or llms.get("deepseek")
     if selected_llm is None:
         raise HTTPException(status_code=503, detail="Mô hình AI hiện chưa sẵn sàng.")
+
+    rag_snippets = []
+    raw_source_files: List[str] = []
+    try:
+        active_retriever = (
+            (retrievers.get("expert") or retrievers.get("standard"))
+            if provider_key == "deepseek"
+            else (retrievers.get("standard") or retrievers.get("expert"))
+        )
+        img_rag_limit = 3 if provider_key == "deepseek" else 2
+        if active_retriever is not None:
+            docs = _dedupe_retrieved_docs(active_retriever.invoke(lookup_query))[:img_rag_limit]
+            for doc in docs:
+                meta = getattr(doc, "metadata", {}) or {}
+                src_raw = str(meta.get("source") or "").strip()
+                src_label = os.path.basename(src_raw) if src_raw else "Tài liệu kỹ thuật"
+                if src_raw and src_raw not in raw_source_files:
+                    raw_source_files.append(src_raw)
+                snippet = str(getattr(doc, "page_content", "") or "").strip()
+                if snippet:
+                    rag_snippets.append(f"[Nguồn: {src_label}]\n{snippet}")
+    except Exception as rag_exc:
+        print(f"[ChatWithImages] Bỏ qua lỗi RAG PDF: {rag_exc}")
+
+    rag_context_text = "\n\n".join(rag_snippets) if rag_snippets else "(Chưa có trích đoạn PDF khớp trực tiếp.)"
 
     system_prompt = (
         "Bạn là Trợ lý Nông nghiệp Ea AI chuyên tư vấn sâu bệnh cây trồng (sầu riêng, cà phê, hồ tiêu...) "

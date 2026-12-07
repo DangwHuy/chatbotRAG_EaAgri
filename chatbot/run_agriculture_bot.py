@@ -1,5 +1,6 @@
 import os
 import glob
+import hashlib
 import shutil
 from types import SimpleNamespace
 from dotenv import load_dotenv
@@ -165,30 +166,90 @@ class DeepSeekChat:
 
         last_response.raise_for_status()
 
+def _file_sha256(filepath: str) -> str:
+    hasher = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
 def initialize_rag():
     embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
 
     base_folder = "knowledge-base"
     vectorstore = Chroma(persist_directory=db_name, embedding_function=embeddings)
-    
-    # Lấy danh sách các file đã được nhúng trong DB (chuẩn hóa đường dẫn đa nền tảng Windows/Linux)
-    existing_data = vectorstore.get(include=["metadatas"])
-    existing_sources = set()
-    existing_basenames = set()
-    for meta in existing_data.get("metadatas", []):
-        if meta and "source" in meta:
-            raw_src = str(meta["source"]).replace("\\", "/")
-            existing_sources.add(os.path.normpath(raw_src).replace("\\", "/"))
-            existing_basenames.add(os.path.basename(raw_src))
-            
-    # Quét thư mục TẤT CẢ các thư mục con để tìm file PDF mới
+
+    # 1. Quét tất cả PDF hiện có trên đĩa và khử trùng lặp nội dung bằng SHA-256
     from langchain_community.document_loaders import PyPDFLoader
-    pdf_files = glob.glob(os.path.join(base_folder, "**", "*.pdf"), recursive=True)
-    new_documents = []
-    
+    pdf_files = sorted(glob.glob(os.path.join(base_folder, "**", "*.pdf"), recursive=True))
+    valid_disk_files = []
+    valid_norm_paths = set()
+    seen_file_hashes = {}
+
     for pdf_file in pdf_files:
         norm_path = os.path.normpath(pdf_file).replace("\\", "/")
         base_name = os.path.basename(norm_path)
+        try:
+            file_hash = _file_sha256(pdf_file)
+        except OSError:
+            continue
+        if file_hash in seen_file_hashes:
+            print(
+                f"⚠️ Bỏ qua file PDF trùng 100% nội dung: {norm_path} "
+                f"(trùng với {seen_file_hashes[file_hash]})"
+            )
+            continue
+        seen_file_hashes[file_hash] = norm_path
+        valid_disk_files.append((pdf_file, norm_path, base_name))
+        valid_norm_paths.add(norm_path)
+
+    # 2. Đồng bộ & dọn dẹp các chunk mồ côi (file đã xóa) hoặc chunk nhúng lặp trong ChromaDB
+    existing_data = vectorstore.get(include=["metadatas", "documents"])
+    existing_ids = existing_data.get("ids") or []
+    existing_metas = existing_data.get("metadatas") or []
+    existing_docs = existing_data.get("documents") or []
+
+    ids_to_delete = []
+    seen_chunk_fingerprints = set()
+    existing_sources = set()
+    existing_basenames = set()
+
+    can_prune_orphans = os.path.isdir(base_folder) and bool(valid_norm_paths)
+
+    for idx, chunk_id in enumerate(existing_ids):
+        meta = existing_metas[idx] if idx < len(existing_metas) else None
+        doc_text = existing_docs[idx] if idx < len(existing_docs) else ""
+        if not meta or "source" not in meta:
+            continue
+
+        raw_src = str(meta["source"]).replace("\\", "/")
+        norm_src = os.path.normpath(raw_src).replace("\\", "/")
+
+        if can_prune_orphans and norm_src not in valid_norm_paths:
+            ids_to_delete.append(chunk_id)
+            continue
+
+        norm_text = " ".join(str(doc_text or "").split())
+        fingerprint = (norm_src, meta.get("page"), norm_text)
+        if norm_text and fingerprint in seen_chunk_fingerprints:
+            ids_to_delete.append(chunk_id)
+            continue
+        seen_chunk_fingerprints.add(fingerprint)
+
+        existing_sources.add(norm_src)
+        existing_basenames.add(os.path.basename(norm_src))
+
+    if ids_to_delete:
+        print(f"🧹 Đang dọn dẹp {len(ids_to_delete)} chunks trùng lặp/mồ côi khỏi ChromaDB...")
+        del_batch = 500
+        for i in range(0, len(ids_to_delete), del_batch):
+            vectorstore.delete(ids=ids_to_delete[i : i + del_batch])
+        print(f"✅ Đã làm sạch {len(ids_to_delete)} chunks thừa (tiết kiệm 100% slot truy xuất)!")
+
+    # 3. Chỉ nhúng các tài liệu thực sự mới chưa có trong DB
+    new_documents = []
+    for pdf_file, norm_path, base_name in valid_disk_files:
         if norm_path not in existing_sources and base_name not in existing_basenames:
             print(f"📄 Phát hiện tài liệu mới: {base_name}")
             loader = PyPDFLoader(pdf_file)
@@ -220,10 +281,17 @@ def initialize_rag():
 
     print(f"Vectorstore đã sẵn sàng với tổng cộng {vectorstore._collection.count()} chunks")
 
-    # Tối ưu tốc độ phản hồi: giữ k=3 (tiêu chuẩn) và k=4 (chuyên sâu) để giảm độ trễ LLM nhưng vẫn đủ ngữ cảnh.
+    # Sử dụng Maximal Marginal Relevance (MMR) để vừa giữ độ sát nghĩa cao (lambda_mult=0.78),
+    # vừa chống trùng lặp đoạn văn và bao phủ đầy đủ các bước quy trình (k=3 Tiêu chuẩn, k=5 Chuyên sâu).
     retrievers = {
-        "standard": vectorstore.as_retriever(search_kwargs={"k": 3}),
-        "expert": vectorstore.as_retriever(search_kwargs={"k": 4}),
+        "standard": vectorstore.as_retriever(
+            search_type="mmr",
+            search_kwargs={"k": 3, "fetch_k": 10, "lambda_mult": 0.78},
+        ),
+        "expert": vectorstore.as_retriever(
+            search_type="mmr",
+            search_kwargs={"k": 5, "fetch_k": 15, "lambda_mult": 0.78},
+        ),
     }
     # Bỏ max_tokens để AI không bị ngắt câu giữa chừng
     llms = {
