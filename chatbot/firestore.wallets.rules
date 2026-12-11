@@ -1,0 +1,19 @@
+// Ghép đoạn này vào firestore.rules hiện có (trong khối `match /databases/{database}/documents`).
+// Ví credits chỉ server (Admin SDK) được ghi; người dùng chỉ đọc được ví của chính mình.
+match /wallets/{uid} {
+  allow read: if request.auth != null && request.auth.uid == uid;
+  allow write: if false;
+
+  match /ledger/{requestId} {
+    allow read: if request.auth != null && request.auth.uid == uid;
+    allow write: if false;
+  }
+  match /grants/{paymentId} {
+    allow read, write: if false;
+  }
+}
+
+match /config/pricing {
+  allow read: if request.auth != null;
+  allow write: if false;
+}

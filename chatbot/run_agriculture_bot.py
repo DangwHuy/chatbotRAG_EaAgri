@@ -70,6 +70,23 @@ class DeepSeekChat:
 
         return {"role": role, "content": content}
 
+    @staticmethod
+    def _usage_from_json(data, model_name):
+        """Đổi trường `usage` kiểu OpenAI sang dạng usage_metadata của LangChain."""
+        usage = (data or {}).get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        input_tokens = int(usage.get("prompt_tokens") or 0)
+        output_tokens = int(usage.get("completion_tokens") or 0)
+        if not input_tokens and not output_tokens:
+            return None
+        return {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": int(usage.get("total_tokens") or input_tokens + output_tokens),
+            "model": data.get("model") or model_name,
+        }
+
     def _prepare_request(self, messages):
         has_images = any(self._message_has_images(m) for m in messages)
         payload_messages = [self._convert_message(message) for message in messages]
@@ -109,7 +126,10 @@ class DeepSeekChat:
                 continue
             response.raise_for_status()
             data = response.json()
-            return SimpleNamespace(content=data["choices"][0]["message"]["content"])
+            return SimpleNamespace(
+                content=data["choices"][0]["message"]["content"],
+                usage_metadata=self._usage_from_json(data, model_name),
+            )
 
         last_response.raise_for_status()
 
@@ -130,6 +150,8 @@ class DeepSeekChat:
                     "temperature": self.temperature,
                     "messages": payload_messages,
                     "stream": True,
+                    # Yêu cầu DeepSeek gửi kèm số token ở chunk cuối để tính credits
+                    "stream_options": {"include_usage": True},
                 },
                 stream=True,
                 timeout=75 if has_images else 60,
@@ -154,6 +176,9 @@ class DeepSeekChat:
                         chunk_json = _json.loads(data_str)
                     except Exception:
                         continue
+                    usage = self._usage_from_json(chunk_json, model_name)
+                    if usage:
+                        yield SimpleNamespace(content="", usage_metadata=usage)
                     choices = chunk_json.get("choices") or []
                     if not choices:
                         continue

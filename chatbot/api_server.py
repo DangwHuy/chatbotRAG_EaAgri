@@ -20,6 +20,9 @@ from farm_context import (
     _get_pest_diseases_records,
 )
 from run_agriculture_bot import initialize_rag
+import billing
+import pricing
+from pricing import UsageMeter, estimate_tokens, llm_model_name, usage_from_message
 
 app = FastAPI(
     title="Ea Agri Chatbot API",
@@ -123,6 +126,8 @@ class ChatResponse(BaseModel):
     videos: List[DiseaseVideo] = []
     processed_images: List[str] = []
     yolo_detections: List[Dict[str, Any]] = []
+    credits_used: Optional[int] = None
+    credits_left: Optional[int] = None
 
 
 class FarmContextDebugResponse(BaseModel):
@@ -752,7 +757,7 @@ def verify_security(
         print(f"[Security] Lỗi xác thực Firebase Token: {e}")
         raise HTTPException(status_code=401, detail=f"Token đăng nhập không hợp lệ hoặc đã hết hạn. Chi tiết lỗi từ server: {str(e)}")
 
-def analyze_user_intent(question: str, history: List[Dict[str, str]], llm) -> str:
+def analyze_user_intent(question: str, history: List[Dict[str, str]], llm, meter: Optional[UsageMeter] = None) -> str:
     from langchain_core.messages import SystemMessage, HumanMessage
 
     # Tối ưu tốc độ & tiết kiệm token: nhận diện tức thì câu chào ngắn hoặc câu xin xem ảnh/video bệnh
@@ -776,6 +781,14 @@ Câu hỏi của người dùng: "{question}"
 Kết quả phân loại (chỉ xuất tên nhóm):"""
     try:
         response = llm.invoke([SystemMessage(content="Chỉ trả về tên nhóm."), HumanMessage(content=prompt)])
+        if meter is not None:
+            meter.add_from_usage(
+                "intent",
+                llm_model_name(llm),
+                usage_from_message(response),
+                fallback_input=prompt,
+                fallback_output=extract_text(response.content),
+            )
         intent = extract_text(response.content).strip().upper()
         if "DISEASE_DIAGNOSIS" in intent: return "DISEASE_DIAGNOSIS"
         if "DISEASE_IMAGE" in intent: return "DISEASE_IMAGE"
@@ -813,21 +826,69 @@ def _dedupe_retrieved_docs(docs: list) -> list:
     return unique_docs
 
 
-def _iter_llm_stream_chunks(selected_llm: Any, messages: list):
-    """Yield text deltas từ Gemini/DeepSeek `.stream()`, tự fallback `.invoke()` nếu cần."""
-    if hasattr(selected_llm, "stream"):
-        for chunk in selected_llm.stream(messages):
-            delta = extract_stream_chunk_text(getattr(chunk, "content", chunk))
-            if delta:
-                yield delta
-    else:
-        resp = selected_llm.invoke(messages)
-        full = extract_text(getattr(resp, "content", ""))
+def _sum_usage(total: Optional[Dict[str, Any]], usage: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not usage:
+        return total
+    merged = dict(total or {})
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        merged[key] = int(merged.get(key) or 0) + int(usage.get(key) or 0)
+    if usage.get("model"):
+        merged["model"] = usage["model"]
+    return merged
+
+
+def _messages_text(messages: list) -> list:
+    return [getattr(m, "content", "") for m in messages or []]
+
+
+def _invoke_llm_metered(selected_llm: Any, messages: list, meter: Optional[UsageMeter]) -> str:
+    """Gọi `.invoke()` và ghi token thật vào meter. Trả về văn bản trả lời."""
+    resp = selected_llm.invoke(messages)
+    text = extract_text(getattr(resp, "content", ""))
+    if meter is not None:
+        meter.add_from_usage(
+            "answer",
+            llm_model_name(selected_llm),
+            usage_from_message(resp),
+            fallback_input=_messages_text(messages),
+            fallback_output=text,
+        )
+    return text
+
+
+def _iter_llm_stream_chunks(selected_llm: Any, messages: list, meter: Optional[UsageMeter] = None):
+    """Yield text deltas từ Gemini/DeepSeek `.stream()`, tự fallback `.invoke()` nếu cần.
+
+    Token thật (usage_metadata của từng chunk) được cộng dồn vào meter khi stream kết thúc.
+    """
+    if not hasattr(selected_llm, "stream"):
+        full = _invoke_llm_metered(selected_llm, messages, meter)
         if full:
             yield full
+        return
+
+    usage_total: Optional[Dict[str, Any]] = None
+    parts: List[str] = []
+    try:
+        for chunk in selected_llm.stream(messages):
+            usage_total = _sum_usage(usage_total, usage_from_message(chunk))
+            delta = extract_stream_chunk_text(getattr(chunk, "content", chunk))
+            if delta:
+                parts.append(delta)
+                yield delta
+    finally:
+        # Ghi cả khi client ngắt giữa chừng: token đã sinh ra vẫn tốn tiền
+        if meter is not None and (parts or usage_total):
+            meter.add_from_usage(
+                "answer",
+                llm_model_name(selected_llm),
+                usage_total,
+                fallback_input=_messages_text(messages),
+                fallback_output="".join(parts),
+            )
 
 
-def _prepare_text_chat_state(payload: Any) -> Dict[str, Any]:
+def _prepare_text_chat_state(payload: Any, meter: Optional[UsageMeter] = None) -> Dict[str, Any]:
     if not retrievers or not llms:
         raise HTTPException(status_code=500, detail="Hệ thống AI chưa sẵn sàng")
 
@@ -844,7 +905,7 @@ def _prepare_text_chat_state(payload: Any) -> Dict[str, Any]:
     current_system_template = system_template_expert if requested_model == "deepseek" else system_template_standard
 
     router_llm = llms.get("gemini", selected_llm)
-    intent = analyze_user_intent(request["question"], request["history"], router_llm)
+    intent = analyze_user_intent(request["question"], request["history"], router_llm, meter)
     print(f"[Router] User Intent: {intent}")
 
     recent_history_items = [
@@ -886,6 +947,8 @@ def _prepare_text_chat_state(payload: Any) -> Dict[str, Any]:
     if intent not in {"GREETING_OR_GENERAL", "FARM_INFO"} and not fast_media_hit:
         retrieval_query = build_retrieval_query(request["question"], request["history"])
         docs = _dedupe_retrieved_docs(selected_retriever.invoke(retrieval_query))
+        if meter is not None:
+            meter.add("embedding", "gemini-embedding", estimate_tokens(retrieval_query), 0, estimated=True)
         analysis_query = build_analysis_query(request["question"], request["history"])
     elif intent == "FARM_INFO":
         analysis_query = build_analysis_query(request["question"], request["history"])
@@ -945,6 +1008,7 @@ def _prepare_text_chat_state(payload: Any) -> Dict[str, Any]:
         "video_requested": video_requested,
         "raw_source_files": raw_source_files,
         "messages": messages,
+        "meter": meter,
     }
 
 
@@ -1008,44 +1072,96 @@ def _build_text_chat_response(raw_answer: str, state: Dict[str, Any]) -> ChatRes
     )
 
 
-@app.post("/api/chat", response_model=ChatResponse, dependencies=[Depends(verify_security)])
-async def chat_endpoint(payload: Any = Body(...)):
+def _billing_reserve(auth_info: Any, endpoint: str, images: int = 0) -> Optional[Dict[str, Any]]:
+    """Giữ chỗ credits trước khi gọi AI. 402 nếu hết credits; None nếu không tính phí."""
+    uid = billing.uid_from_auth(auth_info)
+    if not uid or os.getenv("BILLING_ENABLED", "true").lower() not in {"1", "true", "yes", "on"}:
+        return None
     try:
-        state = _prepare_text_chat_state(payload)
-        response = state["selected_llm"].invoke(state["messages"])
-        raw_answer = extract_text(response.content)
-        return _build_text_chat_response(raw_answer, state)
-    except HTTPException:
+        return billing.reserve(uid, pricing.hold_credits_for(images), endpoint, images)
+    except billing.InsufficientCredits as exc:
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "insufficient_credits",
+                "message": "Bà con đã dùng hết credits. Vui lòng nâng gói hoặc nạp thêm credits.",
+                "credits_left": exc.available,
+                "credits_required": exc.required,
+            },
+        )
+    except Exception as exc:
+        # Firestore lỗi: vẫn phục vụ bà con, chỉ ghi log (fail-open)
+        print(f"[billing] Không giữ chỗ được credits cho {mask_user_id(uid)}: {exc}")
+        return None
+
+
+def _credit_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not summary:
+        return {}
+    return {"credits_used": summary.get("credits_used"), "credits_left": summary.get("credits_left")}
+
+
+@app.post("/api/chat", response_model=ChatResponse)
+async def chat_endpoint(payload: Any = Body(...), auth_info: Any = Depends(verify_security)):
+    meter = UsageMeter(endpoint="/api/chat")
+    reservation = _billing_reserve(auth_info, meter.endpoint)
+    try:
+        state = _prepare_text_chat_state(payload, meter)
+        raw_answer = _invoke_llm_metered(state["selected_llm"], state["messages"], meter)
+        chat_resp = _build_text_chat_response(raw_answer, state)
+    except HTTPException as exc:
+        billing.refund(reservation, str(exc.detail))
         raise
     except Exception as e:
+        billing.refund(reservation, str(e))
         raise HTTPException(status_code=500, detail=str(e))
+    for key, value in _credit_fields(billing.finish(reservation, meter)).items():
+        setattr(chat_resp, key, value)
+    return chat_resp
 
 
-@app.post("/api/chat-stream", dependencies=[Depends(verify_security)])
-async def chat_stream_endpoint(payload: Any = Body(...)):
+@app.post("/api/chat-stream")
+async def chat_stream_endpoint(payload: Any = Body(...), auth_info: Any = Depends(verify_security)):
     from fastapi.responses import StreamingResponse
     import json as _stream_json
 
     if not retrievers or not llms:
         raise HTTPException(status_code=500, detail="Hệ thống AI chưa sẵn sàng")
 
+    meter = UsageMeter(endpoint="/api/chat-stream")
+    reservation = _billing_reserve(auth_info, meter.endpoint)
+
     def _event_stream():
+        settled = False
+        llm_stream = None
         try:
             yield _stream_json.dumps({"type": "status", "message": "Đang tra cứu dữ liệu..."}, ensure_ascii=False) + "\n"
-            state = _prepare_text_chat_state(payload)
+            state = _prepare_text_chat_state(payload, meter)
             chunks: List[str] = []
-            for delta in _iter_llm_stream_chunks(state["selected_llm"], state["messages"]):
+            llm_stream = _iter_llm_stream_chunks(state["selected_llm"], state["messages"], meter)
+            for delta in llm_stream:
                 chunks.append(delta)
                 yield _stream_json.dumps({"type": "chunk", "delta": delta}, ensure_ascii=False) + "\n"
 
             raw_answer = "".join(chunks).strip()
             chat_resp = _build_text_chat_response(raw_answer, state)
             done_payload = chat_resp.model_dump()
+            done_payload.update(_credit_fields(billing.finish(reservation, meter)))
+            settled = True
             done_payload["type"] = "done"
             yield _stream_json.dumps(done_payload, ensure_ascii=False) + "\n"
         except Exception as exc:
             print(f"[api/chat-stream] Error: {exc}")
+            if not settled:
+                billing.refund(reservation, str(exc))
+                settled = True
             yield _stream_json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+        finally:
+            if not settled:
+                # Client ngắt giữa chừng: tính đúng số token đã sinh ra
+                if llm_stream is not None:
+                    llm_stream.close()
+                billing.finish(reservation, meter)
 
     return StreamingResponse(
         _event_stream(),
@@ -1161,6 +1277,7 @@ def _prepare_image_chat_state(
     model_provider: str,
     user_id: Optional[str],
     userId: Optional[str],
+    meter: Optional[UsageMeter] = None,
 ) -> Dict[str, Any]:
     data_urls = [
         f"data:{mime};base64,{_vision_base64.b64encode(raw).decode('utf-8')}"
@@ -1245,6 +1362,8 @@ def _prepare_image_chat_state(
         img_rag_limit = 3 if provider_key == "deepseek" else 2
         if active_retriever is not None:
             docs = _dedupe_retrieved_docs(active_retriever.invoke(lookup_query))[:img_rag_limit]
+            if meter is not None:
+                meter.add("embedding", "gemini-embedding", estimate_tokens(lookup_query), 0, estimated=True)
             for doc in docs:
                 meta = getattr(doc, "metadata", {}) or {}
                 src_raw = str(meta.get("source") or "").strip()
@@ -1308,6 +1427,7 @@ def _prepare_image_chat_state(
         "raw_source_files": raw_source_files,
         "yolo_res": yolo_res,
         "yolo_diseases": yolo_diseases,
+        "meter": meter,
     }
 
 
@@ -1359,7 +1479,7 @@ def _build_image_chat_response(answer_text: str, state: Dict[str, Any]) -> ChatR
     )
 
 
-@app.post("/api/chat-with-images", response_model=ChatResponse, dependencies=[Depends(verify_security)])
+@app.post("/api/chat-with-images", response_model=ChatResponse)
 async def chat_with_images_endpoint(
     files: List[UploadFile] = File(...),
     question: str = Form(""),
@@ -1367,19 +1487,29 @@ async def chat_with_images_endpoint(
     model_provider: str = Form("gemini"),
     user_id: Optional[str] = Form(None),
     userId: Optional[str] = Form(None),
+    auth_info: Any = Depends(verify_security),
 ):
     raw_images = await _read_uploaded_images(files)
-    state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId)
+    meter = UsageMeter(endpoint="/api/chat-with-images", images=len(raw_images))
+    reservation = _billing_reserve(auth_info, meter.endpoint, len(raw_images))
     try:
-        ai_response = state["selected_llm"].invoke(state["messages"])
-        answer_text = extract_text(getattr(ai_response, "content", ""))
+        state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId, meter)
+    except Exception as exc:
+        billing.refund(reservation, str(exc))
+        raise
+    try:
+        answer_text = _invoke_llm_metered(state["selected_llm"], state["messages"], meter)
     except Exception as llm_exc:
         print(f"[ChatWithImages] Lỗi Vision LLM ({state['provider_key']}): {llm_exc}")
+        billing.refund(reservation, str(llm_exc))
         raise HTTPException(status_code=502, detail=f"Lỗi phân tích ảnh AI: {str(llm_exc)}")
-    return _build_image_chat_response(answer_text, state)
+    resp_obj = _build_image_chat_response(answer_text, state)
+    for key, value in _credit_fields(billing.finish(reservation, meter)).items():
+        setattr(resp_obj, key, value)
+    return resp_obj
 
 
-@app.post("/api/chat-with-images-stream", dependencies=[Depends(verify_security)])
+@app.post("/api/chat-with-images-stream")
 async def chat_with_images_stream_endpoint(
     files: List[UploadFile] = File(...),
     question: str = Form(""),
@@ -1387,33 +1517,101 @@ async def chat_with_images_stream_endpoint(
     model_provider: str = Form("gemini"),
     user_id: Optional[str] = Form(None),
     userId: Optional[str] = Form(None),
+    auth_info: Any = Depends(verify_security),
 ):
     from fastapi.responses import StreamingResponse
 
     raw_images = await _read_uploaded_images(files)
+    meter = UsageMeter(endpoint="/api/chat-with-images-stream", images=len(raw_images))
+    reservation = _billing_reserve(auth_info, meter.endpoint, len(raw_images))
 
     def _event_stream():
+        settled = False
+        llm_stream = None
         try:
             yield _vision_json.dumps({"type": "status", "message": "Đang phân tích hình ảnh..."}, ensure_ascii=False) + "\n"
-            state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId)
+            state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId, meter)
             chunks: List[str] = []
-            for delta in _iter_llm_stream_chunks(state["selected_llm"], state["messages"]):
+            llm_stream = _iter_llm_stream_chunks(state["selected_llm"], state["messages"], meter)
+            for delta in llm_stream:
                 chunks.append(delta)
                 yield _vision_json.dumps({"type": "chunk", "delta": delta}, ensure_ascii=False) + "\n"
 
             resp_obj = _build_image_chat_response("".join(chunks), state)
             done_payload = resp_obj.model_dump()
+            done_payload.update(_credit_fields(billing.finish(reservation, meter)))
+            settled = True
             done_payload["type"] = "done"
             yield _vision_json.dumps(done_payload, ensure_ascii=False) + "\n"
         except Exception as exc:
             print(f"[ChatWithImagesStream] Error: {exc}")
+            if not settled:
+                billing.refund(reservation, str(exc))
+                settled = True
             yield _vision_json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+        finally:
+            if not settled:
+                if llm_stream is not None:
+                    llm_stream.close()
+                billing.finish(reservation, meter)
 
     return StreamingResponse(
         _event_stream(),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class WalletGrantRequest(BaseModel):
+    uid: str
+    payment_id: str
+    pack_id: str  # "TOPUP_S" | "TOPUP_M"
+
+
+class DetectionChargeRequest(BaseModel):
+    images: int = 1
+
+
+@app.get("/api/wallet")
+async def wallet_endpoint(auth_info: Any = Depends(verify_security)):
+    """Số dư credits, gói hiện tại, ngày cấp lại và 20 giao dịch gần nhất của chính người dùng."""
+    uid = billing.uid_from_auth(auth_info)
+    if not uid:
+        raise HTTPException(status_code=400, detail="Cần đăng nhập bằng Firebase để xem ví credits.")
+    try:
+        return billing.get_wallet(uid)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Không đọc được ví credits: {exc}")
+
+
+@app.post("/api/wallet/grant")
+async def wallet_grant_endpoint(body: WalletGrantRequest, auth_info: Any = Depends(verify_security)):
+    """Chỉ dành cho máy chủ thanh toán (X-API-Key): cộng credits nạp lẻ SAU KHI đã xác minh giao dịch.
+
+    Gói tháng không cấp ở đây – gói đi theo users/{uid}/subscription/info.
+    """
+    if not isinstance(auth_info, dict) or auth_info.get("type") != "api_key":
+        raise HTTPException(status_code=403, detail="Chỉ máy chủ nội bộ mới được cộng credits.")
+    try:
+        return billing.grant_topup(body.uid, body.payment_id, body.pack_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/usage/detection")
+async def detection_charge_endpoint(body: DetectionChargeRequest, auth_info: Any = Depends(verify_security)):
+    """Trừ credits cho một lần chẩn đoán ảnh bằng dịch vụ YOLO (/predict) mà app gọi trực tiếp.
+
+    Phí cố định DETECTION_CREDITS_PER_CALL (mô hình nội bộ, không tốn token LLM).
+    """
+    images = max(1, min(int(body.images or 1), 5))
+    meter = UsageMeter(endpoint="/predict", images=images, fixed_credits=pricing.DETECTION_CREDITS_PER_CALL)
+    meter.add("detection", "yolo-internal", 0, 0)
+    reservation = _billing_reserve(auth_info, meter.endpoint, 0)
+    if reservation is None:
+        return {"credits_used": 0, "credits_left": None}
+    summary = billing.finish(reservation, meter)
+    return _credit_fields(summary) or {"credits_used": None, "credits_left": None}
 
 
 @app.get("/api/debug/farm-context", response_model=FarmContextDebugResponse, dependencies=[Depends(verify_security)])

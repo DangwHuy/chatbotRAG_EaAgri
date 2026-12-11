@@ -1,0 +1,306 @@
+"""Bảng giá model, quy đổi credits và bộ đếm token (UsageMeter) cho từng request.
+
+1 credit = CREDIT_UNIT_VND đồng chi phí API (giá vốn). Credits trừ của người dùng
+được tính từ token thật mà Gemini/DeepSeek báo về.
+
+Tất cả tham số có thể ghi đè bằng biến môi trường, hoặc bằng document Firestore
+`config/pricing` (xem billing.load_remote_pricing) mà không cần deploy lại.
+GIÁ DƯỚI ĐÂY LÀ ƯỚC LƯỢNG – HÃY KIỂM TRA LẠI TRÊN TRANG GIÁ CHÍNH THỨC.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Cấu hình
+# ---------------------------------------------------------------------------
+
+USD_TO_VND = _env_float("BILLING_USD_TO_VND", 26000)
+CREDIT_UNIT_VND = _env_float("BILLING_CREDIT_UNIT_VND", 50)
+IMAGE_SURCHARGE_VND = _env_float("BILLING_IMAGE_SURCHARGE_VND", 10)  # YOLO + lưu ảnh, mỗi ảnh
+
+# USD cho 1 triệu token: (input, output). Khóa so khớp theo tiền tố tên model.
+MODEL_PRICES_USD_PER_M: Dict[str, tuple] = {
+    "gemini-2.5-flash-lite": (0.10, 0.40),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-pro": (1.25, 10.00),
+    "gemini-embedding": (0.15, 0.0),
+    "deepseek-chat": (0.28, 0.42),
+    "deepseek-reasoner": (0.28, 0.42),
+    "deepseek": (0.28, 0.42),  # các biến thể deepseek-* khác (vd. vision)
+}
+# Model không có trong bảng thì tính theo giá đắt (an toàn cho lợi nhuận).
+FALLBACK_PRICE_USD_PER_M = (0.30, 2.50)
+
+# Gói và hạn mức credits mỗi tháng
+PLANS: Dict[str, Dict[str, Any]] = {
+    "free": {"name": "Ea Cơ Bản", "price_vnd": 0, "monthly_credits": 30},
+    "expert": {"name": "Ea Chuyên Gia", "price_vnd": 49000, "monthly_credits": 300},
+    "farm": {"name": "Ea Nông Trại", "price_vnd": 149000, "monthly_credits": 1000},
+    # Doanh nghiệp: không trừ credits, chỉ ghi sổ chi phí
+    "enterprise": {"name": "Doanh nghiệp", "price_vnd": 0, "monthly_credits": 0, "unlimited": True},
+}
+DEFAULT_PLAN_ID = "free"
+
+# membership_tier trong users/{uid}/subscription/info (app + SePay + admin ghi) -> planId
+TIER_TO_PLAN: Dict[str, str] = {
+    "FREE": "free",
+    "EXPERT": "expert",
+    "PRO": "farm",
+    "ENTERPRISE": "enterprise",
+}
+
+# Phí cố định cho một lần chẩn đoán ảnh bằng YOLO (/predict), tính theo số ảnh
+DETECTION_CREDITS_PER_CALL = int(_env_float("BILLING_DETECTION_CREDITS", 1))
+
+# Khóa = requestedTier trong upgrade_requests (giữ khớp với functions của app và admin)
+TOPUP_PACKS: Dict[str, Dict[str, Any]] = {
+    "TOPUP_S": {"name": "Nạp lẻ S", "price_vnd": 20000, "credits": 100},
+    "TOPUP_M": {"name": "Nạp lẻ M", "price_vnd": 50000, "credits": 280},
+}
+
+# Số credits giữ chỗ trước khi gọi LLM (được hoàn phần dư sau khi quyết toán)
+HOLD_TEXT_CREDITS = int(_env_float("BILLING_HOLD_TEXT", 4))
+HOLD_IMAGE_BASE_CREDITS = int(_env_float("BILLING_HOLD_IMAGE_BASE", 3))
+HOLD_PER_IMAGE_CREDITS = int(_env_float("BILLING_HOLD_PER_IMAGE", 2))
+# Cho phép số dư âm tối đa bấy nhiêu credits khi quyết toán (không cắt ngang câu trả lời)
+MAX_OVERDRAFT_CREDITS = int(_env_float("BILLING_MAX_OVERDRAFT", 5))
+
+
+def apply_overrides(data: Dict[str, Any]) -> None:
+    """Ghi đè cấu hình từ dict (vd. document Firestore config/pricing)."""
+    global USD_TO_VND, CREDIT_UNIT_VND, IMAGE_SURCHARGE_VND, MAX_OVERDRAFT_CREDITS
+    if not isinstance(data, dict):
+        return
+    if data.get("usd_to_vnd"):
+        USD_TO_VND = float(data["usd_to_vnd"])
+    if data.get("credit_unit_vnd"):
+        CREDIT_UNIT_VND = float(data["credit_unit_vnd"])
+    if data.get("image_surcharge_vnd") is not None:
+        IMAGE_SURCHARGE_VND = float(data["image_surcharge_vnd"])
+    if data.get("max_overdraft_credits") is not None:
+        MAX_OVERDRAFT_CREDITS = int(data["max_overdraft_credits"])
+    for key, value in (data.get("model_prices") or {}).items():
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            MODEL_PRICES_USD_PER_M[str(key)] = (float(value[0]), float(value[1]))
+    for plan_id, plan in (data.get("plans") or {}).items():
+        if isinstance(plan, dict):
+            PLANS.setdefault(plan_id, {}).update(plan)
+    for pack_id, pack in (data.get("topup_packs") or {}).items():
+        if isinstance(pack, dict):
+            TOPUP_PACKS.setdefault(pack_id, {}).update(pack)
+
+
+# ---------------------------------------------------------------------------
+# Tính tiền
+# ---------------------------------------------------------------------------
+
+def _normalize_model(model: str) -> str:
+    name = str(model or "").strip().lower()
+    if name.startswith("models/"):
+        name = name[len("models/"):]
+    return name
+
+
+def model_price(model: str) -> tuple:
+    name = _normalize_model(model)
+    # Khớp tiền tố dài nhất trước (gemini-2.5-flash-lite trước gemini-2.5-flash)
+    for key in sorted(MODEL_PRICES_USD_PER_M, key=len, reverse=True):
+        if name.startswith(key):
+            return MODEL_PRICES_USD_PER_M[key]
+    return FALLBACK_PRICE_USD_PER_M
+
+
+def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+    in_price, out_price = model_price(model)
+    return (max(0, input_tokens) * in_price + max(0, output_tokens) * out_price) / 1_000_000
+
+
+def usd_to_vnd(usd: float) -> float:
+    return usd * USD_TO_VND
+
+
+def to_credits(total_cost_vnd: float, min_credits: int = 1) -> int:
+    """Quy đổi chi phí (VND) sang credits, làm tròn lên, tối thiểu min_credits."""
+    if total_cost_vnd <= 0:
+        return min_credits
+    raw = total_cost_vnd / CREDIT_UNIT_VND
+    # Trừ sai số dấu chấm động trước khi làm tròn lên (vd. 2.0000000001 -> 2)
+    return max(min_credits, math.ceil(round(raw, 6)))
+
+
+def estimate_tokens(text: Any) -> int:
+    """Ước lượng thô ~4 ký tự / token khi model không báo usage."""
+    if text is None:
+        return 0
+    if isinstance(text, list):
+        return sum(estimate_tokens(part.get("text") if isinstance(part, dict) else part) for part in text)
+    return max(0, math.ceil(len(str(text)) / 4))
+
+
+def hold_credits_for(images: int = 0) -> int:
+    if images > 0:
+        return HOLD_IMAGE_BASE_CREDITS + HOLD_PER_IMAGE_CREDITS * images
+    return HOLD_TEXT_CREDITS
+
+
+# ---------------------------------------------------------------------------
+# Bộ đếm token cho một request
+# ---------------------------------------------------------------------------
+
+@dataclass
+class UsageCall:
+    purpose: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    estimated: bool
+    cost_usd: float
+
+
+@dataclass
+class UsageMeter:
+    endpoint: str = ""
+    images: int = 0
+    # Phí cố định (vd. chẩn đoán YOLO) thay cho tính theo token
+    fixed_credits: Optional[int] = None
+    calls: List[UsageCall] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def add(
+        self,
+        purpose: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated: bool = False,
+    ) -> None:
+        call = UsageCall(
+            purpose=purpose,
+            model=_normalize_model(model) or "unknown",
+            input_tokens=int(input_tokens or 0),
+            output_tokens=int(output_tokens or 0),
+            estimated=estimated,
+            cost_usd=cost_usd(model, int(input_tokens or 0), int(output_tokens or 0)),
+        )
+        with self._lock:
+            self.calls.append(call)
+
+    def add_from_usage(
+        self,
+        purpose: str,
+        model: str,
+        usage: Optional[Dict[str, Any]],
+        fallback_input: Any = None,
+        fallback_output: Any = None,
+    ) -> None:
+        """Ghi usage thật nếu có, nếu không thì ước lượng từ văn bản."""
+        if usage and (usage.get("input_tokens") or usage.get("output_tokens")):
+            self.add(
+                purpose,
+                usage.get("model") or model,
+                usage.get("input_tokens", 0),
+                usage.get("output_tokens", 0),
+            )
+        else:
+            self.add(
+                purpose,
+                model,
+                estimate_tokens(fallback_input),
+                estimate_tokens(fallback_output),
+                estimated=True,
+            )
+
+    # ---- Tổng hợp ----
+    @property
+    def input_tokens(self) -> int:
+        return sum(c.input_tokens for c in self.calls)
+
+    @property
+    def output_tokens(self) -> int:
+        return sum(c.output_tokens for c in self.calls)
+
+    @property
+    def llm_called(self) -> bool:
+        return any(c.purpose != "embedding" for c in self.calls)
+
+    @property
+    def estimated(self) -> bool:
+        return any(c.estimated for c in self.calls)
+
+    @property
+    def total_cost_usd(self) -> float:
+        return sum(c.cost_usd for c in self.calls)
+
+    @property
+    def total_cost_vnd(self) -> float:
+        return usd_to_vnd(self.total_cost_usd) + IMAGE_SURCHARGE_VND * self.images
+
+    @property
+    def credits(self) -> int:
+        if self.fixed_credits is not None:
+            return self.fixed_credits
+        # Request không gọi LLM nào (vd. lỗi trước khi gọi) thì không tính phí
+        if not self.calls and self.images == 0:
+            return 0
+        return to_credits(self.total_cost_vnd)
+
+    @property
+    def main_model(self) -> str:
+        for c in reversed(self.calls):
+            if c.purpose == "answer":
+                return c.model
+        return self.calls[-1].model if self.calls else ""
+
+    def to_ledger(self) -> Dict[str, Any]:
+        return {
+            "endpoint": self.endpoint,
+            "model": self.main_model,
+            "images": self.images,
+            "inTokens": self.input_tokens,
+            "outTokens": self.output_tokens,
+            "costUsd": round(self.total_cost_usd, 8),
+            "costVnd": round(self.total_cost_vnd, 2),
+            "credits": self.credits,
+            "estimated": self.estimated,
+            "calls": [
+                {
+                    "purpose": c.purpose,
+                    "model": c.model,
+                    "in": c.input_tokens,
+                    "out": c.output_tokens,
+                    "estimated": c.estimated,
+                }
+                for c in self.calls
+            ],
+        }
+
+
+def usage_from_message(message: Any) -> Optional[Dict[str, Any]]:
+    """Đọc usage_metadata từ AIMessage / AIMessageChunk / SimpleNamespace."""
+    usage = getattr(message, "usage_metadata", None)
+    if not usage:
+        return None
+    if isinstance(usage, dict):
+        return usage
+    try:
+        return dict(usage)
+    except Exception:
+        return None
+
+
+def llm_model_name(llm: Any) -> str:
+    return str(getattr(llm, "model", "") or getattr(llm, "model_name", "") or "unknown")
