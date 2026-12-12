@@ -56,6 +56,14 @@ Quy tắc trả lời:
    - Khi ngữ cảnh báo [TRẠNG THÁI HÌNH ẢNH] hoặc [TRẠNG THÁI VIDEO] đã tự động đính kèm: TUYỆT ĐỐI KHÔNG ĐƯỢC nói "không thể hiển thị hình ảnh/video trực tiếp". Hãy nêu đúng tên bệnh, chủ động mời bà con xem ảnh/video thực tế ngay bên dưới và chỉ ra 2-3 dấu hiệu nhận diện chính.
    - Chỉ khi người dùng xin xem ảnh/video mà ngữ cảnh báo chưa có trong kho, mới trả lời lịch sự là kho dữ liệu Ea Agri chưa cập nhật cho bệnh này rồi mô tả dấu hiệu nhận biết.
 4. Đối với nhật ký vườn: Chỉ nhắc nếu thực sự liên quan đến câu hỏi.
+
+QUY TẮC PHẦN HỎI LẠI (rất quan trọng):
+- CHỈ thêm khi thực sự THIẾU thông tin để chẩn đoán/tư vấn chính xác (vd. chưa biết vết bệnh ở đâu, xuất hiện bao lâu, đã phun thuốc gì). Nếu đã đủ thông tin thì KHÔNG thêm.
+- Khi cần, kết thúc câu trả lời bằng một dòng `**Cần hỏi thêm:**`, sau đó 1–2 câu hỏi, mỗi câu một dòng bắt đầu bằng "- ". Cuối mỗi câu hỏi BẮT BUỘC ghi 2–4 lựa chọn trả lời ngắn trong ngoặc vuông, ngăn cách bằng " / ", ví dụ:
+  - Vết bệnh xuất hiện chủ yếu ở đâu? [Lá non / Lá già / Thân cành / Trái]
+  - Bà con đã phun thuốc gì chưa? [Chưa phun / Thuốc gốc đồng / Thuốc khác]
+- Mỗi lựa chọn phải là câu trả lời TRỰC TIẾP cho đúng câu hỏi đó (tối đa 5 chữ), không dùng lựa chọn chung chung.
+- TUYỆT ĐỐI KHÔNG kết thúc bằng câu mời chung chung như "Bà con cần hỗ trợ thêm gì không?", "Bà con có muốn biết thêm...?".
 """
 
 system_template_expert = """Bạn là Kỹ sư Nông nghiệp Cấp cao của dự án Ea Agri (Bản Chuyên sâu).
@@ -78,6 +86,14 @@ Cấu trúc gợi ý khi chẩn đoán / tư vấn trị bệnh:
    - Phục hồi: Dưỡng lại cây/rễ sau bệnh (phân bón, thời điểm, cách bón).
 3. 🛡️ Phòng ngừa & lưu ý an toàn: các biện pháp phòng bệnh và lưu ý khi dùng thuốc.
 (Lưu ý: Nếu bà con chỉ hỏi thông tin số lượng vườn/nhật ký hoặc chỉ xin xem ảnh nhận diện bệnh, hãy trả lời trực tiếp đúng trọng tâm câu hỏi, không ép vào khung điều trị cứng nhắc).
+
+QUY TẮC PHẦN HỎI LẠI (rất quan trọng):
+- CHỈ thêm khi thực sự THIẾU thông tin để chẩn đoán/tư vấn chính xác (vd. chưa biết vết bệnh ở đâu, xuất hiện bao lâu, đã phun thuốc gì). Nếu đã đủ thông tin thì KHÔNG thêm.
+- Khi cần, kết thúc câu trả lời bằng một dòng `**Cần hỏi thêm:**`, sau đó 1–2 câu hỏi, mỗi câu một dòng bắt đầu bằng "- ". Cuối mỗi câu hỏi BẮT BUỘC ghi 2–4 lựa chọn trả lời ngắn trong ngoặc vuông, ngăn cách bằng " / ", ví dụ:
+  - Vết bệnh xuất hiện chủ yếu ở đâu? [Lá non / Lá già / Thân cành / Trái]
+  - Bà con đã phun thuốc gì chưa? [Chưa phun / Thuốc gốc đồng / Thuốc khác]
+- Mỗi lựa chọn phải là câu trả lời TRỰC TIẾP cho đúng câu hỏi đó (tối đa 5 chữ), không dùng lựa chọn chung chung.
+- TUYỆT ĐỐI KHÔNG kết thúc bằng câu mời chung chung như "Bà con cần hỗ trợ thêm gì không?", "Bà con có muốn biết thêm...?".
 """
 
 # Định nghĩa cấu trúc dữ liệu gửi lên và trả về
@@ -307,17 +323,21 @@ def extract_follow_up_questions(answer: Any, limit: int = 3) -> List[str]:
             if len(questions) >= limit:
                 break
 
-    if questions:
-        return questions[:limit]
+    # Chỉ lấy câu hỏi AI chủ động đặt trong phần "Cần hỏi thêm". Không vớt các câu có
+    # dấu "?" khác trong bài (thường là câu mời chung chung) để tránh hỏi lại vô nghĩa.
+    return [q for q in questions if not _is_generic_follow_up(q)][:limit]
 
-    for match in re.findall(r"([^?\n]{8,}\?(?:\s*\[[^\]]+\]|\s*\([^\)]+\))?)", answer_text):
-        question = _clean_follow_up_question(match)
-        if question and question not in questions:
-            questions.append(question)
-        if len(questions) >= limit:
-            break
 
-    return questions[:limit]
+_GENERIC_FOLLOW_UP_PATTERNS = (
+    "cần hỗ trợ thêm", "can ho tro them", "muốn biết thêm", "muon biet them",
+    "còn câu hỏi", "con cau hoi", "hỏi gì thêm", "cần giúp gì", "có cần thêm",
+    "cần tư vấn thêm", "có thắc mắc", "hỗ trợ gì thêm",
+)
+
+
+def _is_generic_follow_up(question: str) -> bool:
+    q = (question or "").lower()
+    return any(p in q for p in _GENERIC_FOLLOW_UP_PATTERNS)
 
 
 def _default_follow_up_options(question: str) -> List[str]:
@@ -368,10 +388,19 @@ def _default_follow_up_options(question: str) -> List[str]:
     return ["Có", "Không", "Không rõ", "Cần kiểm tra thêm"]
 
 
+def _explicit_follow_up_options(question: str) -> List[str]:
+    """Lựa chọn AI ghi trong ngoặc vuông cuối câu hỏi: [A / B / C]."""
+    match = re.search(r"\[([^\]]+)\]\s*$", question.strip())
+    if not match:
+        return []
+    opts = [o.strip(" .") for o in re.split(r"\s*/\s*|\s*\|\s*|\s*;\s*", match.group(1)) if o.strip(" .")]
+    return opts[:4] if len(opts) >= 2 else []
+
+
 def build_follow_up_options(questions: List[str]) -> List[Dict[str, Any]]:
     result = []
     for q in questions[:3]:
-        opts = _default_follow_up_options(q)
+        opts = _explicit_follow_up_options(q) or _default_follow_up_options(q)
         # Loại bỏ ngoặc vuông chứa option ra khỏi tiêu đề câu hỏi để hiển thị trên UI sạch đẹp hơn
         clean_q = re.sub(r"\s*(\[[^\]]*\]|\([^\)]*\))\s*$", "", q).strip()
         result.append({"question": clean_q, "options": opts})
