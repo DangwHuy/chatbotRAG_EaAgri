@@ -26,12 +26,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 import pricing
+from pricing import cr
 
 HOLD_TTL_SECONDS = 15 * 60  # khoản giữ chỗ bị bỏ quên (server sập) tự hết hạn
 
 
 class InsufficientCredits(Exception):
-    def __init__(self, available: int, required: int):
+    def __init__(self, available: float, required: float):
         super().__init__(f"Không đủ credits: còn {available}, cần tối thiểu {required}")
         self.available = available
         self.required = required
@@ -76,7 +77,7 @@ def new_wallet(plan_id: str = pricing.DEFAULT_PLAN_ID, now: Optional[datetime] =
         "planId": plan_id,
         "planKey": None,
         "planExpiresAt": None,
-        "planCredits": int(_plan(plan_id)["monthly_credits"]),
+        "planCredits": cr(_plan(plan_id)["monthly_credits"]),
         "topupCredits": 0,
         "periodStart": now,
         "periodEnd": add_months(now),
@@ -111,7 +112,7 @@ def apply_plan_sync(wallet: Dict[str, Any], sub: Optional[Dict[str, Any]], now: 
     wallet["planId"] = plan_id
     wallet["planKey"] = plan_key
     wallet["planExpiresAt"] = expires
-    wallet["planCredits"] = int(_plan(plan_id)["monthly_credits"])
+    wallet["planCredits"] = cr(_plan(plan_id)["monthly_credits"])
     wallet["periodStart"] = now
     wallet["periodEnd"] = add_months(now)
     return True
@@ -129,7 +130,7 @@ def apply_renewal(wallet: Dict[str, Any], now: Optional[datetime] = None) -> boo
         start = add_months(start)
     wallet["periodStart"] = start
     wallet["periodEnd"] = add_months(start)
-    wallet["planCredits"] = int(_plan(wallet.get("planId"))["monthly_credits"])
+    wallet["planCredits"] = cr(_plan(wallet.get("planId"))["monthly_credits"])
     return True
 
 
@@ -141,30 +142,32 @@ def expire_stale_holds(wallet: Dict[str, Any], now_ts: Optional[float] = None) -
     return len(fresh) != len(holds)
 
 
-def held_total(wallet: Dict[str, Any]) -> int:
-    return sum(int(v.get("credits", 0)) for v in (wallet.get("holds") or {}).values())
+def held_total(wallet: Dict[str, Any]) -> float:
+    return cr(sum(cr(v.get("credits", 0)) for v in (wallet.get("holds") or {}).values()))
 
 
-def balance(wallet: Dict[str, Any]) -> int:
+def balance(wallet: Dict[str, Any]) -> float:
     """Số credits còn dùng được (đã trừ các khoản đang giữ chỗ)."""
     if is_unlimited(wallet):
         return 999999
-    return int(wallet.get("planCredits", 0)) + int(wallet.get("topupCredits", 0)) - held_total(wallet)
+    return cr(cr(wallet.get("planCredits", 0)) + cr(wallet.get("topupCredits", 0)) - held_total(wallet))
 
 
-def minimum_to_start(hold: int) -> int:
-    return max(1, hold - pricing.MAX_OVERDRAFT_CREDITS)
+def minimum_to_start(hold: float) -> float:
+    # Câu hỏi chữ thường chỉ tốn 0,1–1 credit: còn ít nhất 0,1 là cho hỏi, phần thiếu
+    # được bù bằng hạn mức âm MAX_OVERDRAFT_CREDITS (xoá khi sang kỳ mới).
+    return cr(max(0.1, hold - pricing.MAX_OVERDRAFT_CREDITS))
 
 
-def apply_reserve(wallet: Dict[str, Any], request_id: str, hold: int, now_ts: Optional[float] = None) -> int:
+def apply_reserve(wallet: Dict[str, Any], request_id: str, hold: float, now_ts: Optional[float] = None) -> float:
     """Giữ chỗ credits cho một request. Trả về số credits thực sự giữ."""
     if is_unlimited(wallet):
-        return 0
+        return 0.0
     available = balance(wallet)
     required = minimum_to_start(hold)
     if available < required:
         raise InsufficientCredits(available, required)
-    held = max(0, min(hold, available))
+    held = cr(max(0, min(hold, available)))
     holds = dict(wallet.get("holds") or {})
     holds[request_id] = {"credits": held, "ts": now_ts if now_ts is not None else time.time()}
     wallet["holds"] = holds
@@ -177,7 +180,7 @@ def apply_release(wallet: Dict[str, Any], request_id: str) -> None:
     wallet["holds"] = holds
 
 
-def apply_settle(wallet: Dict[str, Any], request_id: str, actual: int) -> Dict[str, int]:
+def apply_settle(wallet: Dict[str, Any], request_id: str, actual: float) -> Dict[str, float]:
     """Bỏ khoản giữ chỗ rồi trừ chi phí thật: credits gói trước, nạp lẻ sau.
 
     Cho phép âm tối đa MAX_OVERDRAFT_CREDITS (trừ vào credits gói, sẽ được xoá khi
@@ -185,26 +188,27 @@ def apply_settle(wallet: Dict[str, Any], request_id: str, actual: int) -> Dict[s
     """
     apply_release(wallet, request_id)
     if is_unlimited(wallet):
-        return {"charged": 0, "fromPlan": 0, "fromTopup": 0}
-    plan_credits = int(wallet.get("planCredits", 0))
-    topup_credits = int(wallet.get("topupCredits", 0))
+        return {"charged": 0.0, "fromPlan": 0.0, "fromTopup": 0.0}
+    actual = cr(actual)
+    plan_credits = cr(wallet.get("planCredits", 0))
+    topup_credits = cr(wallet.get("topupCredits", 0))
     others_held = held_total(wallet)
 
-    chargeable = max(0, min(actual, plan_credits + topup_credits - others_held + pricing.MAX_OVERDRAFT_CREDITS))
-    from_plan = min(chargeable, max(0, plan_credits))
-    remaining = chargeable - from_plan
-    from_topup = min(remaining, max(0, topup_credits))
-    remaining -= from_topup
+    chargeable = cr(max(0, min(actual, plan_credits + topup_credits - others_held + pricing.MAX_OVERDRAFT_CREDITS)))
+    from_plan = cr(min(chargeable, max(0, plan_credits)))
+    remaining = cr(chargeable - from_plan)
+    from_topup = cr(min(remaining, max(0, topup_credits)))
+    remaining = cr(remaining - from_topup)
     # Phần còn lại (overdraft) trừ vào credits gói -> có thể âm
-    from_plan += remaining
+    from_plan = cr(from_plan + remaining)
 
-    wallet["planCredits"] = plan_credits - from_plan
-    wallet["topupCredits"] = topup_credits - from_topup
+    wallet["planCredits"] = cr(plan_credits - from_plan)
+    wallet["topupCredits"] = cr(topup_credits - from_topup)
     return {"charged": chargeable, "fromPlan": from_plan, "fromTopup": from_topup}
 
 
-def apply_grant_topup(wallet: Dict[str, Any], credits: int) -> None:
-    wallet["topupCredits"] = int(wallet.get("topupCredits", 0)) + int(credits)
+def apply_grant_topup(wallet: Dict[str, Any], credits: float) -> None:
+    wallet["topupCredits"] = cr(cr(wallet.get("topupCredits", 0)) + cr(credits))
 
 
 def public_wallet(wallet: Dict[str, Any]) -> Dict[str, Any]:
@@ -220,8 +224,8 @@ def public_wallet(wallet: Dict[str, Any]) -> Dict[str, Any]:
         "unlimited": bool(plan.get("unlimited")),
         "planName": plan.get("name", plan_id),
         "monthlyCredits": int(plan.get("monthly_credits", 0)),
-        "planCredits": int(wallet.get("planCredits", 0)),
-        "topupCredits": int(wallet.get("topupCredits", 0)),
+        "planCredits": cr(wallet.get("planCredits", 0)),
+        "topupCredits": cr(wallet.get("topupCredits", 0)),
         "heldCredits": held_total(wallet),
         "balance": balance(wallet),
         "periodStart": _iso(wallet.get("periodStart")),
@@ -292,7 +296,7 @@ def _write_wallet(txn, ref, wallet: Dict[str, Any]) -> None:
     txn.set(ref, data)
 
 
-def reserve(uid: str, hold: int, endpoint: str, images: int = 0) -> Dict[str, Any]:
+def reserve(uid: str, hold: float, endpoint: str, images: int = 0) -> Dict[str, Any]:
     """Giữ chỗ credits. Raise InsufficientCredits nếu không đủ."""
     load_remote_pricing()
     request_id = uuid.uuid4().hex
@@ -339,7 +343,12 @@ def settle(reservation: Dict[str, Any], meter: "pricing.UsageMeter") -> Dict[str
         return split["charged"], balance(wallet)
 
     charged, left = _txn(_db().transaction())
-    return {"credits_used": charged, "credits_left": left}
+    return {
+        "credits_used": charged,
+        "credits_left": left,
+        "tokens_in": meter.input_tokens,
+        "tokens_out": meter.output_tokens,
+    }
 
 
 def refund(reservation: Optional[Dict[str, Any]], reason: str = "") -> None:

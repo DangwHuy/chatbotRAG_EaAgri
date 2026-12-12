@@ -20,20 +20,29 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(pricing.model_price("deepseek-flash"), (0.28, 0.42))
         self.assertEqual(pricing.model_price("mystery-model"), pricing.FALLBACK_PRICE_USD_PER_M)
 
-    def test_to_credits_rounds_up_with_minimum(self):
-        self.assertEqual(pricing.to_credits(0), 1)
-        self.assertEqual(pricing.to_credits(1), 1)
-        self.assertEqual(pricing.to_credits(50), 1)
-        self.assertEqual(pricing.to_credits(50.01), 2)
-        self.assertEqual(pricing.to_credits(100), 2)
+    def test_to_credits_is_fractional_by_cost(self):
+        self.assertEqual(pricing.to_credits(0), 0)
+        self.assertEqual(pricing.to_credits(5.8), 0.12)     # câu rất ngắn
+        self.assertEqual(pricing.to_credits(26.95), 0.54)   # câu thường
+        self.assertEqual(pricing.to_credits(50), 1.0)
+        self.assertEqual(pricing.to_credits(50.01), 1.01)   # làm tròn lên ở mức 0,01
+        self.assertEqual(pricing.to_credits(137.2), 2.75)
+
+    def test_longer_answer_costs_more_credits(self):
+        short, long_ = UsageMeter(), UsageMeter()
+        short.add("answer", "gemini-2.5-flash", 1200, 150)
+        long_.add("answer", "gemini-2.5-flash", 1200, 1500)
+        self.assertLess(short.credits, long_.credits)
+        self.assertLess(short.credits, 1)
 
     def test_typical_text_question_is_about_two_credits(self):
         m = UsageMeter(endpoint="/api/chat")
         m.add("intent", "gemini-2.5-flash", 500, 10)
         m.add("embedding", "gemini-embedding", 40, 0, estimated=True)
         m.add("answer", "gemini-2.5-flash", 6000, 500)
-        # ~$0.0033 * 26000 ≈ 86đ -> 2 credits
-        self.assertEqual(m.credits, 2)
+        # ~$0.0033 * 26000 ≈ 86đ -> ~1,73 credits (lẻ, không làm tròn theo lượt)
+        self.assertAlmostEqual(m.credits, pricing.to_credits(m.total_cost_vnd))
+        self.assertTrue(1.5 < m.credits < 2)
         self.assertEqual(m.main_model, "gemini-2.5-flash")
         self.assertTrue(m.llm_called)
 
@@ -104,10 +113,17 @@ class WalletLogicTests(unittest.TestCase):
         held = billing.apply_reserve(self.wallet, "r1", 4, now_ts=0)
         self.assertEqual(held, 4)
         self.assertEqual(billing.balance(self.wallet), 8)
-        split = billing.apply_settle(self.wallet, "r1", 3)
-        self.assertEqual(split, {"charged": 3, "fromPlan": 2, "fromTopup": 1})
-        self.assertEqual((self.wallet["planCredits"], self.wallet["topupCredits"]), (0, 9))
+        split = billing.apply_settle(self.wallet, "r1", 2.37)
+        self.assertEqual(split, {"charged": 2.37, "fromPlan": 2, "fromTopup": 0.37})
+        self.assertEqual((self.wallet["planCredits"], self.wallet["topupCredits"]), (0, 9.63))
         self.assertEqual(billing.held_total(self.wallet), 0)
+
+    def test_many_small_charges_have_no_float_drift(self):
+        self.wallet["planCredits"] = 30
+        for i in range(100):
+            billing.apply_reserve(self.wallet, f"r{i}", 3, now_ts=0)
+            billing.apply_settle(self.wallet, f"r{i}", 0.13)
+        self.assertEqual(self.wallet["planCredits"], 17.0)
 
     def test_insufficient_credits_blocks(self):
         self.wallet["planCredits"] = 0

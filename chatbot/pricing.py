@@ -64,7 +64,7 @@ TIER_TO_PLAN: Dict[str, str] = {
 }
 
 # Phí cố định cho một lần chẩn đoán ảnh bằng YOLO (/predict), tính theo số ảnh
-DETECTION_CREDITS_PER_CALL = int(_env_float("BILLING_DETECTION_CREDITS", 1))
+DETECTION_CREDITS_PER_CALL = _env_float("BILLING_DETECTION_CREDITS", 1)
 
 # Khóa = requestedTier trong upgrade_requests (giữ khớp với functions của app và admin)
 TOPUP_PACKS: Dict[str, Dict[str, Any]] = {
@@ -73,11 +73,11 @@ TOPUP_PACKS: Dict[str, Dict[str, Any]] = {
 }
 
 # Số credits giữ chỗ trước khi gọi LLM (được hoàn phần dư sau khi quyết toán)
-HOLD_TEXT_CREDITS = int(_env_float("BILLING_HOLD_TEXT", 4))
-HOLD_IMAGE_BASE_CREDITS = int(_env_float("BILLING_HOLD_IMAGE_BASE", 3))
-HOLD_PER_IMAGE_CREDITS = int(_env_float("BILLING_HOLD_PER_IMAGE", 2))
+HOLD_TEXT_CREDITS = _env_float("BILLING_HOLD_TEXT", 3)
+HOLD_IMAGE_BASE_CREDITS = _env_float("BILLING_HOLD_IMAGE_BASE", 3)
+HOLD_PER_IMAGE_CREDITS = _env_float("BILLING_HOLD_PER_IMAGE", 2)
 # Cho phép số dư âm tối đa bấy nhiêu credits khi quyết toán (không cắt ngang câu trả lời)
-MAX_OVERDRAFT_CREDITS = int(_env_float("BILLING_MAX_OVERDRAFT", 5))
+MAX_OVERDRAFT_CREDITS = _env_float("BILLING_MAX_OVERDRAFT", 3)
 
 
 def apply_overrides(data: Dict[str, Any]) -> None:
@@ -92,7 +92,7 @@ def apply_overrides(data: Dict[str, Any]) -> None:
     if data.get("image_surcharge_vnd") is not None:
         IMAGE_SURCHARGE_VND = float(data["image_surcharge_vnd"])
     if data.get("max_overdraft_credits") is not None:
-        MAX_OVERDRAFT_CREDITS = int(data["max_overdraft_credits"])
+        MAX_OVERDRAFT_CREDITS = float(data["max_overdraft_credits"])
     for key, value in (data.get("model_prices") or {}).items():
         if isinstance(value, (list, tuple)) and len(value) == 2:
             MODEL_PRICES_USD_PER_M[str(key)] = (float(value[0]), float(value[1]))
@@ -133,13 +133,28 @@ def usd_to_vnd(usd: float) -> float:
     return usd * USD_TO_VND
 
 
-def to_credits(total_cost_vnd: float, min_credits: int = 1) -> int:
-    """Quy đổi chi phí (VND) sang credits, làm tròn lên, tối thiểu min_credits."""
+CREDIT_DECIMALS = 2  # credits lẻ tới 0,01
+
+
+def cr(value: Any) -> float:
+    """Chuẩn hoá số credits về 2 chữ số thập phân (tránh sai số dấu chấm động)."""
+    try:
+        return round(float(value or 0) + 0.0, CREDIT_DECIMALS)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def to_credits(total_cost_vnd: float) -> float:
+    """Quy đổi chi phí API thật (VND) sang credits lẻ, đúng theo token đã dùng.
+
+    Không làm tròn lên theo lượt: câu ngắn trừ ít, câu dài / có ảnh trừ nhiều.
+    Làm tròn lên ở mức 0,01 credit để không bao giờ thu thấp hơn giá vốn.
+    """
     if total_cost_vnd <= 0:
-        return min_credits
+        return 0.0
     raw = total_cost_vnd / CREDIT_UNIT_VND
-    # Trừ sai số dấu chấm động trước khi làm tròn lên (vd. 2.0000000001 -> 2)
-    return max(min_credits, math.ceil(round(raw, 6)))
+    step = 10 ** CREDIT_DECIMALS
+    return cr(math.ceil(round(raw * step, 6)) / step)
 
 
 def estimate_tokens(text: Any) -> int:
@@ -151,7 +166,7 @@ def estimate_tokens(text: Any) -> int:
     return max(0, math.ceil(len(str(text)) / 4))
 
 
-def hold_credits_for(images: int = 0) -> int:
+def hold_credits_for(images: int = 0) -> float:
     if images > 0:
         return HOLD_IMAGE_BASE_CREDITS + HOLD_PER_IMAGE_CREDITS * images
     return HOLD_TEXT_CREDITS
@@ -176,7 +191,7 @@ class UsageMeter:
     endpoint: str = ""
     images: int = 0
     # Phí cố định (vd. chẩn đoán YOLO) thay cho tính theo token
-    fixed_credits: Optional[int] = None
+    fixed_credits: Optional[float] = None
     calls: List[UsageCall] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -250,9 +265,9 @@ class UsageMeter:
         return usd_to_vnd(self.total_cost_usd) + IMAGE_SURCHARGE_VND * self.images
 
     @property
-    def credits(self) -> int:
+    def credits(self) -> float:
         if self.fixed_credits is not None:
-            return self.fixed_credits
+            return cr(self.fixed_credits)
         # Request không gọi LLM nào (vd. lỗi trước khi gọi) thì không tính phí
         if not self.calls and self.images == 0:
             return 0

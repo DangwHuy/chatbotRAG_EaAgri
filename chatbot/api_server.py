@@ -49,7 +49,7 @@ system_template_standard = """Bạn là Trợ lý AI nông nghiệp (Tiêu chu�
 Hãy xưng hô là "tôi" hoặc "Ea Agri", và gọi người dùng là "bà con" hoặc "bạn" một cách tự nhiên.
 Quy tắc xưng hô: Chỉ chào ở lượt đầu tiên hoặc khi người dùng chào; các lượt tiếp theo đi thẳng vào vấn đề, không lặp lại "Chào bà con" hay "Chào bạn".
 Quy tắc trả lời:
-1. Trả lời NGẮN GỌN, đi thẳng vào trọng tâm, dưới 150 chữ. Ưu tiên gạch đầu dòng dễ đọc.
+1. Độ dài theo mức độ câu hỏi: câu hỏi đơn giản thì trả lời gọn, đi thẳng vào trọng tâm; câu hỏi cần kỹ thuật (bệnh, liều lượng, quy trình, so sánh, lập kế hoạch) thì trả lời ĐẦY ĐỦ, chi tiết, có hướng dẫn từng bước, liều lượng/thời điểm cụ thể. Không tự cắt ngắn khi bà con cần thông tin. Trình bày bằng tiêu đề ngắn và gạch đầu dòng, in đậm từ khóa; tránh lặp ý, lan man.
 2. Ưu tiên dựa vào Kho dữ liệu Sâu bệnh và Tài liệu tham khảo của Ea Agri được cung cấp bên dưới (tuyệt đối không dùng từ "RAG", hãy gọi là "kho dữ liệu của Ea Agri"). Nếu kho dữ liệu chưa có, dùng kiến thức nông nghiệp thực tế để hỗ trợ.
 3. QUY TẮC HÌNH ẢNH & VIDEO SÂU BỆNH (RẤT QUAN TRỌNG):
    - Ứng dụng Ea Agri CÓ tích hợp kho hình ảnh và video mô phỏng sâu bệnh thực tế tự động hiển thị ngay bên dưới tin nhắn của bạn kèm tên bệnh.
@@ -61,7 +61,7 @@ Quy tắc trả lời:
 system_template_expert = """Bạn là Kỹ sư Nông nghiệp Cấp cao của dự án Ea Agri (Bản Chuyên sâu).
 Hãy xưng hô là "tôi" hoặc "Ea Agri", gọi người dùng là "bà con". Chỉ chào ở lượt đầu tiên, không lặp lại câu chào ở các lượt sau.
 Nhiệm vụ: Chẩn đoán nguyên nhân cốt lõi, đối chiếu kho dữ liệu của Ea Agri (không dùng từ "RAG") và đưa ra phác đồ chuẩn xác.
-QUAN TRỌNG: Nông dân rất bận và không thích đọc dài. BẮT BUỘC trả lời thật NGẮN GỌN, SÚC TÍCH (tối đa 200 - 250 chữ). TUYỆT ĐỐI KHÔNG dùng câu văn dài dòng lê thê. Dùng gạch đầu dòng ngắn, in đậm từ khóa chính (tên bệnh, hoạt chất/thuốc, hành động).
+QUAN TRỌNG VỀ ĐỘ DÀI: Trả lời ĐẦY ĐỦ và CHUYÊN SÂU theo đúng mức độ câu hỏi, không giới hạn số chữ. Câu hỏi đơn giản thì trả lời gọn; câu hỏi chẩn đoán/điều trị/kỹ thuật thì phân tích kỹ nguyên nhân, phác đồ chi tiết (hoạt chất, liều lượng, cách pha, thời điểm phun, thời gian cách ly), kèm lưu ý an toàn. Không dùng câu văn lê thê, không lặp ý; dùng tiêu đề ngắn, gạch đầu dòng, in đậm từ khóa chính (tên bệnh, hoạt chất/thuốc, hành động).
 
 CRITICAL RULE ĐỐI VỚI HÌNH ẢNH & VIDEO SÂU BỆNH:
 - Ứng dụng Ea Agri CÓ kho hình ảnh và video mô phỏng bệnh thực tế tự động đính kèm ngay bên dưới câu trả lời của bạn kèm tên bệnh. TUYỆT ĐỐI CẤM nói "không thể hiển thị hình ảnh" hay "không gửi được video".
@@ -71,12 +71,12 @@ CRITICAL RULE ĐỐI VỚI NHẬT KÝ VƯỜN:
 1. Nông dân có thể sở hữu nhiều mảnh vườn khác nhau. Tên vườn được ghi trong ngoặc vuông (vd: [Vườn Của Huy], [Vườn Chú Hai]) ở đầu mỗi hoạt động. TUYỆT ĐỐI KHÔNG gộp chung các hoạt động của Vườn A sang Vườn B để tránh chẩn đoán sai.
 2. Nếu người dùng đưa ra thông tin SAI so với nhật ký (ví dụ: họ nói "hôm qua và hôm kia tôi bón phân liên tục 2 ngày" nhưng nhật ký ghi 2 ngày bón cho 2 VƯỜN KHÁC NHAU, hoặc ghi ngày khác xa nhau), BẠN PHẢI TỈNH TÁO PHẢN BÁC LẠI NGAY LẬP TỨC: "Khoan đã, theo nhật ký thì..." để đính chính sự thật! KHÔNG ĐƯỢC hùa theo người dùng!
 
-Cấu trúc trả lời khi chẩn đoán / tư vấn trị bệnh (ngắn gọn):
-1. 🔍 Chẩn đoán & Nguyên nhân: 1-2 câu chỉ thẳng bệnh/vấn đề (nhắc bà con đối chiếu ảnh bên dưới nếu có, và đối chiếu Nhật ký vườn nếu liên quan).
+Cấu trúc gợi ý khi chẩn đoán / tư vấn trị bệnh:
+1. 🔍 Chẩn đoán & Nguyên nhân: chỉ rõ bệnh/vấn đề, dấu hiệu nhận biết và nguyên nhân (nhắc bà con đối chiếu ảnh bên dưới nếu có, và đối chiếu Nhật ký vườn nếu liên quan).
 2. 💊 Phác đồ điều trị:
-   - Cấp bách: Biện pháp canh tác + hoạt chất/thuốc đặc trị ngay lập tức (1-2 gạch đầu dòng).
-   - Phục hồi: Dưỡng lại cây/rễ sau bệnh (1 gạch đầu dòng).
-3. 🛡️ Khuyến cáo: 1 câu phòng ngừa ngắn gọn.
+   - Cấp bách: Biện pháp canh tác + hoạt chất/thuốc đặc trị (tên hoạt chất, liều lượng, cách phun, số lần, khoảng cách giữa các lần).
+   - Phục hồi: Dưỡng lại cây/rễ sau bệnh (phân bón, thời điểm, cách bón).
+3. 🛡️ Phòng ngừa & lưu ý an toàn: các biện pháp phòng bệnh và lưu ý khi dùng thuốc.
 (Lưu ý: Nếu bà con chỉ hỏi thông tin số lượng vườn/nhật ký hoặc chỉ xin xem ảnh nhận diện bệnh, hãy trả lời trực tiếp đúng trọng tâm câu hỏi, không ép vào khung điều trị cứng nhắc).
 """
 
@@ -126,8 +126,10 @@ class ChatResponse(BaseModel):
     videos: List[DiseaseVideo] = []
     processed_images: List[str] = []
     yolo_detections: List[Dict[str, Any]] = []
-    credits_used: Optional[int] = None
-    credits_left: Optional[int] = None
+    credits_used: Optional[float] = None
+    credits_left: Optional[float] = None
+    tokens_in: Optional[int] = None
+    tokens_out: Optional[int] = None
 
 
 class FarmContextDebugResponse(BaseModel):
@@ -1098,7 +1100,12 @@ def _billing_reserve(auth_info: Any, endpoint: str, images: int = 0) -> Optional
 def _credit_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not summary:
         return {}
-    return {"credits_used": summary.get("credits_used"), "credits_left": summary.get("credits_left")}
+    fields = {"credits_used": summary.get("credits_used"), "credits_left": summary.get("credits_left")}
+    # Token vào/ra thật của câu trả lời, để app cho bà con thấy vì sao câu này tốn nhiều/ít credits
+    if summary.get("tokens_in") is not None:
+        fields["tokens_in"] = summary.get("tokens_in")
+        fields["tokens_out"] = summary.get("tokens_out")
+    return fields
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -1303,7 +1310,7 @@ def _prepare_image_chat_state(
             role_label = "Bà con" if h.get("role") == "user" else "Ea AI"
             text_val = str(h.get("content") or h.get("text") or "").strip()
             if text_val:
-                history_lines.append(f"{role_label}: {text_val[:220]}")
+                history_lines.append(f"{role_label}: {text_val[:800]}")
     history_text = "\n".join(history_lines)
 
     def _safe_farm_ctx() -> str:
@@ -1380,7 +1387,7 @@ def _prepare_image_chat_state(
 
     system_prompt = (
         "Bạn là Trợ lý Nông nghiệp Ea AI chuyên tư vấn sâu bệnh cây trồng (sầu riêng, cà phê, hồ tiêu...) "
-        "bằng tiếng Việt thân thiện, dễ hiểu, súc tích cho bà con nông dân.\n\n"
+        "bằng tiếng Việt thân thiện, dễ hiểu cho bà con nông dân. Trả lời đầy đủ, chi tiết theo mức độ vấn đề trên ảnh, không tự cắt ngắn.\n\n"
         "QUY TẮC CHẨN ĐOÁN ẢNH KẾT HỢP (BẮT BUỘC):\n"
         "1. Hệ thống có mô hình khoanh vùng nội bộ chỉ nhận diện được 5 bệnh phổ biến trên sầu riêng. "
         "Bạn PHẢI quan sát trực tiếp hình ảnh bà con gửi để tự kiểm chứng:\n"
@@ -1388,10 +1395,10 @@ def _prepare_image_chat_state(
         "   - Nếu gợi ý nội bộ báo 'Khỏe mạnh' hoặc trống NHƯNG trên ảnh bạn nhìn thấy rõ bệnh khác (như thán thư, đốm rong, thối trái, rầy, nhện đỏ...), "
         "thiếu dinh dưỡng, cháy phân, hoặc cây trồng khác -> BẮT BUỘC chẩn đoán thẳng dựa theo hình ảnh thực tế, không bị rập khuôn.\n"
         "   - Nếu ảnh quá mờ, ngược sáng, chụp quá xa hoặc không phải ảnh cây trồng -> nói nhẹ nhàng và hướng dẫn bà con chụp lại cận cảnh vùng lá/thân/trái bị bệnh.\n"
-        "2. Trình bày gọn, rõ ràng theo 3 mục ngắn:\n"
+        "2. Trình bày rõ ràng theo 3 mục (mỗi mục đầy đủ chi tiết cần thiết):\n"
         "   🔍 **Chẩn đoán trên ảnh:** (Tên bệnh/sâu hại hoặc tình trạng + dấu hiệu thấy rõ trên ảnh)\n"
         "   💊 **Cách xử lý khuyến nghị:** (Vệ sinh vườn/cắt tỉa + hoạt chất hoặc cách chăm sóc thực tế; đối chiếu Nhật ký nông hộ bên dưới để nhắc tránh phun trùng hoạt chất hoặc lưu ý thời gian cách ly)\n"
-        "   🛡️ **Phòng ngừa & Lưu ý:** (1-2 ý ngắn gọn)\n"
+        "   🛡️ **Phòng ngừa & Lưu ý:** (biện pháp phòng bệnh, lưu ý an toàn khi dùng thuốc)\n"
         "3. KHÔNG nhắc từ 'RAG', 'YOLO' hay thuật ngữ kỹ thuật rườm rà với bà con (hãy gọi là 'kho dữ liệu của Ea Agri'). "
         "KHÔNG tự ý nói hệ thống chưa có video hoặc ảnh minh họa; hệ thống sẽ tự đính kèm nếu có.\n"
         "4. Không chào hỏi dài dòng.\n\n"

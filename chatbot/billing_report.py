@@ -40,7 +40,7 @@ def main() -> None:
         uid = snap.reference.parent.parent.id
         ts = _as_dt(d.get("ts"))
         day = ts.strftime("%Y-%m-%d") if ts else "?"
-        charged = int(d.get("charged", d.get("credits", 0)) or 0)
+        charged = float(d.get("charged", d.get("credits", 0)) or 0)
         cost = float(d.get("costVnd", 0) or 0)
         for bucket in (by_day[day], by_endpoint[d.get("endpoint", "?")], by_plan[d.get("planId", "?")], total):
             bucket["req"] += 1
@@ -49,7 +49,7 @@ def main() -> None:
         by_user[uid]["credits"] += charged
         by_user[uid]["cost"] += cost
         total["estimated"] += 1 if d.get("estimated") else 0
-        total["absorbed"] += max(0, int(d.get("credits", 0) or 0) - charged)
+        total["absorbed"] += max(0.0, float(d.get("credits", 0) or 0) - charged)
 
     # Doanh thu = yêu cầu nâng gói / nạp lẻ đã duyệt (SePay hoặc admin), giá theo bảng giá server
     plan_prices = {"EXPERT": pricing.PLANS["expert"]["price_vnd"], "PRO": pricing.PLANS["farm"]["price_vnd"]}
@@ -65,7 +65,7 @@ def main() -> None:
 
     def _row(name, b):
         avg = b["credits"] / b["req"] if b["req"] else 0
-        return f"{name:<32} {b['req']:>7} {b['credits']:>9} {b['cost']:>12,.0f}đ {avg:>8.2f}"
+        return f"{name:<32} {b['req']:>7} {b['credits']:>9.2f} {b['cost']:>12,.0f}đ {avg:>8.2f}"
 
     header = f"{'':<32} {'Lượt':>7} {'Credits':>9} {'Chi phí API':>13} {'TB/lượt':>8}"
     print(f"\n=== Báo cáo {args.days} ngày (1 credit = {pricing.CREDIT_UNIT_VND:.0f}đ giá vốn) ===")
@@ -76,14 +76,14 @@ def main() -> None:
 
     print(f"\n-- Tổng --\n{header}\n{_row('Tất cả', total)}")
     print(f"Lượt dùng token ước lượng (model không báo usage): {total['estimated']}")
-    print(f"Credits server chịu do vượt hạn mức âm: {total['absorbed']}")
+    print(f"Credits server chịu do vượt hạn mức âm: {total['absorbed']:.2f}")
     print(f"Doanh thu (gói + nạp lẻ đã duyệt): {revenue:,.0f}đ")
     if revenue:
         print(f"Chi phí API / doanh thu: {total['cost'] / revenue:.1%}  (mục tiêu ≤ 30%)")
 
     print(f"\n-- Top {args.top} người dùng tốn nhất --")
     for uid, b in sorted(by_user.items(), key=lambda kv: kv[1]["cost"], reverse=True)[: args.top]:
-        print(f"{mask_user_id(uid):<24} {b['credits']:>7} credits {b['cost']:>10,.0f}đ")
+        print(f"{mask_user_id(uid):<24} {b['credits']:>9.2f} credits {b['cost']:>10,.0f}đ")
 
 
 if __name__ == "__main__":

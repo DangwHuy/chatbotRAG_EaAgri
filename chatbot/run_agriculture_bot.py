@@ -22,6 +22,7 @@ os.environ['GOOGLE_API_KEY'] = os.getenv('GOOGLE_API_KEY', '')
 # Config
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_MAX_OUTPUT_TOKENS = int(os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS", "8192"))
 DEEPSEEK_VISION_MODEL = os.getenv("DEEPSEEK_VISION_MODEL", "deepseek-flash")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 db_name = "vector_db_agri_gemini"
@@ -117,9 +118,11 @@ class DeepSeekChat:
                 json={
                     "model": model_name,
                     "temperature": self.temperature,
+                    # deepseek-chat mặc định chỉ 4096 token ra; nâng lên mức tối đa để câu trả lời dài không bị cắt
+                    "max_tokens": DEEPSEEK_MAX_OUTPUT_TOKENS,
                     "messages": payload_messages,
                 },
-                timeout=75 if has_images else 60,
+                timeout=(15, 180),  # (kết nối, chờ đọc) – câu trả lời dài cần thời gian
             )
             last_response = response
             if response.status_code in (400, 404) and idx + 1 < len(candidate_models):
@@ -148,13 +151,15 @@ class DeepSeekChat:
                 json={
                     "model": model_name,
                     "temperature": self.temperature,
+                    # deepseek-chat mặc định chỉ 4096 token ra; nâng lên mức tối đa để câu trả lời dài không bị cắt
+                    "max_tokens": DEEPSEEK_MAX_OUTPUT_TOKENS,
                     "messages": payload_messages,
                     "stream": True,
                     # Yêu cầu DeepSeek gửi kèm số token ở chunk cuối để tính credits
                     "stream_options": {"include_usage": True},
                 },
                 stream=True,
-                timeout=75 if has_images else 60,
+                timeout=(15, 180),  # (kết nối, chờ đọc) – câu trả lời dài cần thời gian
             )
             last_response = response
             if response.status_code in (400, 404) and idx + 1 < len(candidate_models):
@@ -347,7 +352,7 @@ Quy tắc xưng hô và mở đầu (CRITICAL GREETING RULE):
 
 Quy tắc trả lời:
 1. Nếu người dùng chỉ chào hỏi ngắn (ví dụ: "Hi", "Chào bạn", "Cảm ơn"): Hãy đáp lại lịch sự, thân thiện và KHÔNG nhắc đến nguồn tham khảo.
-2. Nếu người dùng hỏi kiến thức nông nghiệp có trong tài liệu RAG: Hãy dựa vào tài liệu được cung cấp dưới đây để trả lời ngắn gọn, đúng trọng tâm. Ở ĐÚNG CUỐI câu trả lời, BẮT BUỘC phải tự động thêm dòng trích dẫn nguồn theo đúng định dạng: `\n\n*(Nguồn tham khảo: tên_file.pdf)*`.
+2. Nếu người dùng hỏi kiến thức nông nghiệp có trong tài liệu RAG: Hãy dựa vào tài liệu được cung cấp dưới đây để trả lời đúng trọng tâm, đầy đủ chi tiết theo mức độ câu hỏi. Ở ĐÚNG CUỐI câu trả lời, BẮT BUỘC phải tự động thêm dòng trích dẫn nguồn theo đúng định dạng: `\n\n*(Nguồn tham khảo: tên_file.pdf)*`.
 3. Khi kiến thức không có trong tài liệu RAG hoặc RAG trống: Bạn ĐƯỢC PHÉP mở rộng sử dụng kiến thức nông nghiệp chuyên môn tổng hợp (General AI Knowledge) để tư vấn đầy đủ cho bà con. Khi sử dụng kiến thức mở rộng bên ngoài, bắt buộc giải thích thân thiện: "Dạ, hiện trong kho dữ liệu của Ea Agri chưa ghi nhận chi tiết này, tuy nhiên theo kiến thức nông nghiệp thực tế..." và KHÔNG tự ghi nguồn tham khảo giả. Tuyệt đối không từ chối trả lời nếu câu hỏi thuộc lĩnh vực nông nghiệp!
 """
 
