@@ -16,8 +16,10 @@ class PricingTests(unittest.TestCase):
     def test_model_price_prefix_match(self):
         self.assertEqual(pricing.model_price("models/gemini-2.5-flash"), (0.30, 2.50))
         self.assertEqual(pricing.model_price("gemini-2.5-flash-lite"), (0.10, 0.40))
-        self.assertEqual(pricing.model_price("deepseek-chat"), (0.28, 0.42))
-        self.assertEqual(pricing.model_price("deepseek-flash"), (0.28, 0.42))
+        # Giá gốc (thấp điểm); giờ cao điểm DeepSeek x2 kiểm tra ở test_tts.DeepSeekPricingTests
+        self.assertEqual(pricing._base_model_price("deepseek-chat"), (0.15, 0.60))
+        self.assertEqual(pricing._base_model_price("deepseek-flash"), (0.15, 0.60))
+        self.assertEqual(pricing._base_model_price("deepseek-v4-pro"), (0.66, 1.98))
         self.assertEqual(pricing.model_price("mystery-model"), pricing.FALLBACK_PRICE_USD_PER_M)
 
     def test_to_credits_is_fractional_by_cost(self):
@@ -104,7 +106,7 @@ class WalletLogicTests(unittest.TestCase):
         self.wallet = billing.new_wallet("expert", now=self.now)
 
     def test_new_wallet_has_plan_credits(self):
-        self.assertEqual(self.wallet["planCredits"], 300)
+        self.assertEqual(self.wallet["planCredits"], 240)
         self.assertEqual(self.wallet["periodEnd"], datetime(2027, 1, 12, tzinfo=timezone.utc))
 
     def test_reserve_settle_charges_plan_first_then_topup(self):
@@ -155,7 +157,7 @@ class WalletLogicTests(unittest.TestCase):
         self.wallet["topupCredits"] = 40
         later = self.now + timedelta(days=75)
         self.assertTrue(billing.apply_renewal(self.wallet, now=later))
-        self.assertEqual(self.wallet["planCredits"], 300)
+        self.assertEqual(self.wallet["planCredits"], 240)
         self.assertEqual(self.wallet["topupCredits"], 40)
         self.assertLessEqual(self.wallet["periodStart"], later)
         self.assertGreater(self.wallet["periodEnd"], later)
@@ -178,21 +180,21 @@ class WalletLogicTests(unittest.TestCase):
         w["planCredits"] = 3
         w["topupCredits"] = 50
         self.assertTrue(billing.apply_plan_sync(w, self._sub("PRO"), now=self.now))
-        self.assertEqual((w["planId"], w["planCredits"], w["topupCredits"]), ("farm", 1000, 50))
+        self.assertEqual((w["planId"], w["planCredits"], w["topupCredits"]), ("farm", 750, 50))
         # Cùng gói, cùng ngày bắt đầu -> không cấp lại
         w["planCredits"] = 10
         self.assertFalse(billing.apply_plan_sync(w, self._sub("PRO"), now=self.now + timedelta(days=3)))
         self.assertEqual(w["planCredits"], 10)
         # Mua lại (ngày bắt đầu mới) -> cấp lại
         self.assertTrue(billing.apply_plan_sync(w, self._sub("PRO", start_days=20, end_days=50), now=self.now + timedelta(days=20)))
-        self.assertEqual(w["planCredits"], 1000)
+        self.assertEqual(w["planCredits"], 750)
 
     def test_expired_paid_plan_falls_back_to_free(self):
         w = billing.new_wallet("free", now=self.now)
         billing.apply_plan_sync(w, self._sub("EXPERT"), now=self.now)
         self.assertEqual(w["planId"], "expert")
         billing.apply_plan_sync(w, self._sub("EXPERT"), now=self.now + timedelta(days=31))
-        self.assertEqual((w["planId"], w["planCredits"]), ("free", 30))
+        self.assertEqual((w["planId"], w["planCredits"]), ("free", 15))
 
     def test_enterprise_is_not_charged(self):
         w = billing.new_wallet("free", now=self.now)

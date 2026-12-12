@@ -892,6 +892,9 @@ def _sum_usage(total: Optional[Dict[str, Any]], usage: Optional[Dict[str, Any]])
     merged = dict(total or {})
     for key in ("input_tokens", "output_tokens", "total_tokens"):
         merged[key] = int(merged.get(key) or 0) + int(usage.get(key) or 0)
+    cached = pricing.cached_tokens_of(usage)
+    if cached:
+        merged["cache_read_tokens"] = int(merged.get("cache_read_tokens") or 0) + cached
     if usage.get("model"):
         merged["model"] = usage["model"]
     return merged

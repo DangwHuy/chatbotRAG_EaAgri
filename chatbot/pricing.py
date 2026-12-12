@@ -42,10 +42,22 @@ MODEL_PRICES_USD_PER_M: Dict[str, tuple] = {
     "gemini-3.8-flash-lite-tts": (0.50, 6.00),
     "gemini-3.8-flash-tts": (1.00, 20.00),
     "gemini-2.5-flash-preview-tts": (0.50, 10.00),
-    "deepseek-chat": (0.28, 0.42),
-    "deepseek-reasoner": (0.28, 0.42),
-    "deepseek": (0.28, 0.42),  # các biến thể deepseek-* khác (vd. vision)
+    # DeepSeek (api-docs.deepseek.com/quick_start/pricing): giá THẤP ĐIỂM, giờ cao điểm x2
+    # (xem DEEPSEEK_PEAK_WINDOWS_UTC). deepseek-chat / deepseek-v4-flash cũ đều chạy và
+    # tính giá như deepseek-flash.
+    "deepseek-v4-pro": (0.66, 1.98),
+    "deepseek-flash": (0.15, 0.60),
+    "deepseek": (0.15, 0.60),  # deepseek-chat, deepseek-v4-flash, bản vision...
 }
+# Giá phần prompt DeepSeek đã lưu đệm (cache hit), giá thấp điểm.
+CACHE_HIT_PRICE_USD_PER_M: Dict[str, float] = {
+    "deepseek-v4-pro": 0.022,
+    "deepseek": 0.003,
+}
+# DeepSeek cao điểm: 01:00–04:00 và 06:00–10:00 UTC (8h–11h, 13h–17h giờ VN), thứ 2–6.
+# Bỏ qua ngày lễ Trung Quốc (lúc đó DeepSeek tính giá thấp điểm): thu dư, không thu thiếu.
+DEEPSEEK_PEAK_WINDOWS_UTC = ((1, 4), (6, 10))
+DEEPSEEK_PEAK_MULTIPLIER = 2.0
 # Giá Google đã báo trước sẽ thay đổi: (ngày áp dụng YYYY-MM-DD, (input, output)).
 SCHEDULED_PRICES_USD_PER_M: Dict[str, List[tuple]] = {
     "gemini-3.8-flash-lite-tts": [("2027-01-01", (1.00, 12.00))],
@@ -55,9 +67,9 @@ FALLBACK_PRICE_USD_PER_M = (0.30, 2.50)
 
 # Gói và hạn mức credits mỗi tháng
 PLANS: Dict[str, Dict[str, Any]] = {
-    "free": {"name": "Ea Cơ Bản", "price_vnd": 0, "monthly_credits": 30},
-    "expert": {"name": "Ea Chuyên Gia", "price_vnd": 49000, "monthly_credits": 300},
-    "farm": {"name": "Ea Nông Trại", "price_vnd": 149000, "monthly_credits": 1000},
+    "free": {"name": "Ea Cơ Bản", "price_vnd": 0, "monthly_credits": 15},
+    "expert": {"name": "Ea Chuyên Gia", "price_vnd": 49000, "monthly_credits": 240},
+    "farm": {"name": "Ea Nông Trại", "price_vnd": 149000, "monthly_credits": 750},
     # Doanh nghiệp: không trừ credits, chỉ ghi sổ chi phí
     "enterprise": {"name": "Doanh nghiệp", "price_vnd": 0, "monthly_credits": 0, "unlimited": True},
 }
@@ -130,7 +142,40 @@ def _normalize_model(model: str) -> str:
     return name
 
 
-def model_price(model: str) -> tuple:
+def is_deepseek_peak(now: Optional[Any] = None) -> bool:
+    import datetime as _dt
+
+    now = now or _dt.datetime.now(_dt.timezone.utc)
+    if now.tzinfo is not None:
+        now = now.astimezone(_dt.timezone.utc)
+    if now.weekday() >= 5:
+        return False
+    return any(start <= now.hour < end for start, end in DEEPSEEK_PEAK_WINDOWS_UTC)
+
+
+def _peak_factor(model: str, now: Optional[Any] = None) -> float:
+    if _normalize_model(model).startswith("deepseek") and is_deepseek_peak(now):
+        return DEEPSEEK_PEAK_MULTIPLIER
+    return 1.0
+
+
+def cache_hit_price(model: str, now: Optional[Any] = None) -> Optional[float]:
+    """Giá 1M token prompt đã lưu đệm; None nếu model không có giá riêng (tính đủ giá)."""
+    name = _normalize_model(model)
+    for key in sorted(CACHE_HIT_PRICE_USD_PER_M, key=len, reverse=True):
+        if name.startswith(key):
+            return CACHE_HIT_PRICE_USD_PER_M[key] * _peak_factor(model, now)
+    return None
+
+
+def model_price(model: str, now: Optional[Any] = None) -> tuple:
+    """Giá (input, output) USD / 1M token tại thời điểm [now] (mặc định: bây giờ)."""
+    base = _base_model_price(model)
+    factor = _peak_factor(model, now)
+    return (base[0] * factor, base[1] * factor)
+
+
+def _base_model_price(model: str) -> tuple:
     name = _normalize_model(model)
     # Khớp tiền tố dài nhất trước (gemini-2.5-flash-lite trước gemini-2.5-flash)
     for key in sorted(MODEL_PRICES_USD_PER_M, key=len, reverse=True):
@@ -144,9 +189,37 @@ def model_price(model: str) -> tuple:
     return FALLBACK_PRICE_USD_PER_M
 
 
-def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
-    in_price, out_price = model_price(model)
-    return (max(0, input_tokens) * in_price + max(0, output_tokens) * out_price) / 1_000_000
+def cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+    now: Optional[Any] = None,
+) -> float:
+    in_price, out_price = model_price(model, now)
+    input_tokens = max(0, input_tokens)
+    cached = min(max(0, cached_tokens), input_tokens)
+    hit_price = cache_hit_price(model, now)
+    if hit_price is None:
+        cached = 0  # không có giá lưu đệm riêng: tính đủ giá
+    return (
+        (input_tokens - cached) * in_price
+        + cached * (hit_price or 0.0)
+        + max(0, output_tokens) * out_price
+    ) / 1_000_000
+
+
+def cached_tokens_of(usage: Optional[Dict[str, Any]]) -> int:
+    """Số token prompt được lưu đệm (DeepSeek prompt_cache_hit_tokens / LangChain cache_read)."""
+    if not usage:
+        return 0
+    value = usage.get("cache_read_tokens")
+    if value is None:
+        value = (usage.get("input_token_details") or {}).get("cache_read")
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def usd_to_vnd(usd: float) -> float:
@@ -204,6 +277,7 @@ class UsageCall:
     output_tokens: int
     estimated: bool
     cost_usd: float
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -222,6 +296,7 @@ class UsageMeter:
         input_tokens: int,
         output_tokens: int,
         estimated: bool = False,
+        cached_tokens: int = 0,
     ) -> None:
         call = UsageCall(
             purpose=purpose,
@@ -229,7 +304,8 @@ class UsageMeter:
             input_tokens=int(input_tokens or 0),
             output_tokens=int(output_tokens or 0),
             estimated=estimated,
-            cost_usd=cost_usd(model, int(input_tokens or 0), int(output_tokens or 0)),
+            cost_usd=cost_usd(model, int(input_tokens or 0), int(output_tokens or 0), int(cached_tokens or 0)),
+            cached_tokens=int(cached_tokens or 0),
         )
         with self._lock:
             self.calls.append(call)
@@ -249,6 +325,7 @@ class UsageMeter:
                 usage.get("model") or model,
                 usage.get("input_tokens", 0),
                 usage.get("output_tokens", 0),
+                cached_tokens=cached_tokens_of(usage),
             )
         else:
             self.add(
@@ -317,6 +394,7 @@ class UsageMeter:
                     "model": c.model,
                     "in": c.input_tokens,
                     "out": c.output_tokens,
+                    "cached": c.cached_tokens,
                     "estimated": c.estimated,
                 }
                 for c in self.calls

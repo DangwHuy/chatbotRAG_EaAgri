@@ -54,3 +54,51 @@ class VoiceModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeepSeekPricingTests(unittest.TestCase):
+    def setUp(self):
+        import datetime as dt
+        self.dt = dt
+        self.offpeak = dt.datetime(2026, 12, 12, 15, 45, tzinfo=dt.timezone.utc)  # thứ 7
+        self.peak = dt.datetime(2026, 12, 14, 2, 0, tzinfo=dt.timezone.utc)  # thứ 2, 9h VN
+        self.evening = dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.timezone.utc)  # thứ 2, 19h VN
+
+    def test_peak_windows(self):
+        self.assertFalse(pricing.is_deepseek_peak(self.offpeak))
+        self.assertTrue(pricing.is_deepseek_peak(self.peak))
+        self.assertFalse(pricing.is_deepseek_peak(self.evening))
+        self.assertTrue(pricing.is_deepseek_peak(self.dt.datetime(2026, 12, 14, 9, 59, tzinfo=self.dt.timezone.utc)))
+        self.assertFalse(pricing.is_deepseek_peak(self.dt.datetime(2026, 12, 14, 4, 0, tzinfo=self.dt.timezone.utc)))
+
+    def test_flash_prices(self):
+        self.assertEqual(pricing.model_price("deepseek-flash", self.offpeak), (0.15, 0.60))
+        self.assertEqual(pricing.model_price("deepseek-flash", self.peak), (0.30, 1.20))
+        self.assertEqual(pricing.model_price("deepseek-chat", self.peak), (0.30, 1.20))
+        # Gemini không có giờ cao điểm
+        self.assertEqual(pricing.model_price("gemini-2.5-flash", self.peak), (0.30, 2.50))
+
+    def test_real_ledger_example(self):
+        # Câu 1,55 cr ngày 12/12: 7.217 vào / 1.209 ra
+        off = pricing.cost_usd("deepseek-flash", 7217, 1209, now=self.offpeak)
+        peak = pricing.cost_usd("deepseek-flash", 7217, 1209, now=self.peak)
+        self.assertAlmostEqual(off, (7217 * 0.15 + 1209 * 0.60) / 1e6)
+        self.assertAlmostEqual(peak, off * 2)
+
+    def test_cache_hit_cheaper(self):
+        full = pricing.cost_usd("deepseek-flash", 7000, 1000, now=self.offpeak)
+        cached = pricing.cost_usd("deepseek-flash", 7000, 1000, cached_tokens=5000, now=self.offpeak)
+        self.assertAlmostEqual(cached, (2000 * 0.15 + 5000 * 0.003 + 1000 * 0.60) / 1e6)
+        self.assertLess(cached, full)
+        # Gemini: không có giá lưu đệm riêng -> tính đủ
+        self.assertEqual(
+            pricing.cost_usd("gemini-2.5-flash", 1000, 100, cached_tokens=800),
+            pricing.cost_usd("gemini-2.5-flash", 1000, 100),
+        )
+
+    def test_meter_reads_deepseek_cache(self):
+        meter = pricing.UsageMeter(endpoint="/t")
+        meter.add_from_usage("answer", "deepseek-flash",
+                             {"input_tokens": 7000, "output_tokens": 1000, "cache_read_tokens": 5000})
+        self.assertEqual(meter.calls[0].cached_tokens, 5000)
+        self.assertEqual(meter.to_ledger()["calls"][0]["cached"], 5000)

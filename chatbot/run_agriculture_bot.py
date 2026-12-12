@@ -85,6 +85,8 @@ class DeepSeekChat:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": int(usage.get("total_tokens") or input_tokens + output_tokens),
+            # Phần prompt DeepSeek đã lưu đệm: giá rẻ hơn ~50 lần
+            "cache_read_tokens": int(usage.get("prompt_cache_hit_tokens") or 0),
             "model": data.get("model") or model_name,
         }
 
