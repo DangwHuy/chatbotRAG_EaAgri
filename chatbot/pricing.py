@@ -38,9 +38,17 @@ MODEL_PRICES_USD_PER_M: Dict[str, tuple] = {
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-embedding": (0.15, 0.0),
+    # Giọng đọc (TTS): input là chữ, output là token âm thanh (~25 token / giây)
+    "gemini-3.8-flash-lite-tts": (0.50, 6.00),
+    "gemini-3.8-flash-tts": (1.00, 20.00),
+    "gemini-2.5-flash-preview-tts": (0.50, 10.00),
     "deepseek-chat": (0.28, 0.42),
     "deepseek-reasoner": (0.28, 0.42),
     "deepseek": (0.28, 0.42),  # các biến thể deepseek-* khác (vd. vision)
+}
+# Giá Google đã báo trước sẽ thay đổi: (ngày áp dụng YYYY-MM-DD, (input, output)).
+SCHEDULED_PRICES_USD_PER_M: Dict[str, List[tuple]] = {
+    "gemini-3.8-flash-lite-tts": [("2027-01-01", (1.00, 12.00))],
 }
 # Model không có trong bảng thì tính theo giá đắt (an toàn cho lợi nhuận).
 FALLBACK_PRICE_USD_PER_M = (0.30, 2.50)
@@ -74,6 +82,7 @@ TOPUP_PACKS: Dict[str, Dict[str, Any]] = {
 
 # Số credits giữ chỗ trước khi gọi LLM (được hoàn phần dư sau khi quyết toán)
 HOLD_TEXT_CREDITS = _env_float("BILLING_HOLD_TEXT", 3)
+HOLD_TTS_CREDITS = _env_float("BILLING_HOLD_TTS", 3)  # một đoạn đọc tối đa ~600 ký tự
 HOLD_IMAGE_BASE_CREDITS = _env_float("BILLING_HOLD_IMAGE_BASE", 3)
 HOLD_PER_IMAGE_CREDITS = _env_float("BILLING_HOLD_PER_IMAGE", 2)
 # Cho phép số dư âm tối đa bấy nhiêu credits khi quyết toán (không cắt ngang câu trả lời)
@@ -108,6 +117,12 @@ def apply_overrides(data: Dict[str, Any]) -> None:
 # Tính tiền
 # ---------------------------------------------------------------------------
 
+def _today_iso() -> str:
+    import datetime as _dt
+
+    return _dt.date.today().isoformat()
+
+
 def _normalize_model(model: str) -> str:
     name = str(model or "").strip().lower()
     if name.startswith("models/"):
@@ -120,7 +135,12 @@ def model_price(model: str) -> tuple:
     # Khớp tiền tố dài nhất trước (gemini-2.5-flash-lite trước gemini-2.5-flash)
     for key in sorted(MODEL_PRICES_USD_PER_M, key=len, reverse=True):
         if name.startswith(key):
-            return MODEL_PRICES_USD_PER_M[key]
+            price = MODEL_PRICES_USD_PER_M[key]
+            today = _today_iso()
+            for start, scheduled in SCHEDULED_PRICES_USD_PER_M.get(key, []):
+                if today >= start:
+                    price = scheduled
+            return price
     return FALLBACK_PRICE_USD_PER_M
 
 

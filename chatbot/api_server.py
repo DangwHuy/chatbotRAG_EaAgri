@@ -44,6 +44,33 @@ app.add_middleware(
 retrievers = None
 llms = None
 
+# Chế độ trò chuyện bằng giọng nói: câu trả lời sẽ được đọc thành tiếng (tts.py)
+VOICE_MODE_INSTRUCTIONS = """
+CHẾ ĐỘ TRÒ CHUYỆN BẰNG GIỌNG NÓI (bắt buộc, ưu tiên cao hơn mọi quy tắc trình bày ở trên):
+- Câu trả lời sẽ được ĐỌC THÀNH TIẾNG cho bà con nghe, như đang gọi điện tư vấn.
+- Trả lời ngắn gọn 2–5 câu văn nói tự nhiên, thân thiện, đi thẳng vào ý chính quan trọng nhất.
+- KHÔNG dùng markdown, tiêu đề, gạch đầu dòng, đánh số, in đậm, bảng, emoji, link.
+- Viết số, đơn vị theo cách đọc: "hai mươi lăm gam cho mười lít nước", "bảy ngày", không viết "25g/10L".
+- Tên hoạt chất giữ nguyên, nói rõ ràng.
+- Không có phần "Cần hỏi thêm". Nếu thật sự thiếu thông tin thì kết thúc bằng MỘT câu hỏi ngắn tự nhiên.
+- Nếu bà con muốn chi tiết hơn ("nói kỹ hơn", "giải thích thêm") thì trả lời dài hơn, tối đa khoảng 10 câu, vẫn là văn nói.
+"""
+
+
+VOICE_MODE_REMINDER = (
+    "LƯU Ý: Bà con đang NGHE bằng giọng nói. Bỏ qua mọi khung trình bày (tiêu đề, mục, gạch đầu dòng, in đậm). "
+    "Chỉ trả lời 2–5 câu văn nói liền mạch, nêu ý quan trọng nhất và một việc cần làm ngay. "
+    "Không vượt quá khoảng 90 chữ trừ khi bà con xin nói kỹ hơn."
+)
+
+
+def is_voice_mode(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    value = payload.get("voice_mode") or payload.get("voiceMode")
+    return value is True or str(value).lower() in {"1", "true", "yes"}
+
+
 system_template_standard = """Bạn là Trợ lý AI nông nghiệp (Tiêu chuẩn) của dự án Ea Agri.
 Đóng vai một trợ lý phản ứng nhanh, hỗ trợ bà con khi đang ở ngoài đồng.
 Hãy xưng hô là "tôi" hoặc "Ea Agri", và gọi người dùng là "bà con" hoặc "bạn" một cách tự nhiên.
@@ -107,6 +134,7 @@ class ChatRequest(BaseModel):
     model_provider: Optional[str] = "gemini"
     userId: Optional[str] = None
     user_id: Optional[str] = None
+    voice_mode: Optional[bool] = False
 
 
 class FollowUpOption(BaseModel):
@@ -741,6 +769,7 @@ def normalize_chat_payload(payload: Any) -> Dict[str, Any]:
         "history": history,
         "model_provider": normalize_model_provider(payload),
         "user_id": user_id,
+        "voice_mode": is_voice_mode(payload),
     }
 
 security = HTTPBearer(auto_error=False)
@@ -1017,8 +1046,13 @@ def _prepare_text_chat_state(payload: Any, meter: Optional[UsageMeter] = None) -
     if context:
         prompt_parts.append(f"Tài liệu tham khảo:\n{context}")
     prompt_parts.append(f"Câu hỏi của người dùng: {request['question']}")
+    if request.get("voice_mode"):
+        # Đặt ngay cạnh câu hỏi: các quy tắc trình bày markdown trong system prompt rất mạnh
+        prompt_parts.append(VOICE_MODE_REMINDER)
     prompt = "\n\n".join(prompt_parts)
 
+    if request.get("voice_mode"):
+        current_system_template = current_system_template + VOICE_MODE_INSTRUCTIONS
     messages = [SystemMessage(content=current_system_template)]
     for msg in request["history"]:
         if msg["role"] == "user":
@@ -1048,7 +1082,7 @@ def _build_text_chat_response(raw_answer: str, state: Dict[str, Any]) -> ChatRes
     intent = state["intent"]
     follow_up_questions = (
         []
-        if intent == "GREETING_OR_GENERAL"
+        if intent == "GREETING_OR_GENERAL" or request.get("voice_mode")
         else extract_follow_up_questions(raw_answer)
     )
     follow_up_options = build_follow_up_options(follow_up_questions)
@@ -1103,13 +1137,14 @@ def _build_text_chat_response(raw_answer: str, state: Dict[str, Any]) -> ChatRes
     )
 
 
-def _billing_reserve(auth_info: Any, endpoint: str, images: int = 0) -> Optional[Dict[str, Any]]:
+def _billing_reserve(auth_info: Any, endpoint: str, images: int = 0, kind: str = "") -> Optional[Dict[str, Any]]:
     """Giữ chỗ credits trước khi gọi AI. 402 nếu hết credits; None nếu không tính phí."""
     uid = billing.uid_from_auth(auth_info)
     if not uid or os.getenv("BILLING_ENABLED", "true").lower() not in {"1", "true", "yes", "on"}:
         return None
     try:
-        return billing.reserve(uid, pricing.hold_credits_for(images), endpoint, images)
+        hold = pricing.HOLD_TTS_CREDITS if kind == "tts" else pricing.hold_credits_for(images)
+        return billing.reserve(uid, hold, endpoint, images)
     except billing.InsufficientCredits as exc:
         raise HTTPException(
             status_code=402,
@@ -1204,6 +1239,49 @@ async def chat_stream_endpoint(payload: Any = Body(...), auth_info: Any = Depend
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class TtsRequest(BaseModel):
+    text: str
+    voice: Optional[str] = None
+
+
+@app.post("/api/tts")
+async def tts_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_security)):
+    """Đọc một đoạn câu trả lời thành giọng nói tự nhiên (WAV 24 kHz). Trừ credits theo token âm thanh."""
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import Response
+    import tts as _tts
+
+    speech = _tts.clean_for_speech(body.text)
+    if not speech:
+        raise HTTPException(status_code=400, detail="Thiếu nội dung cần đọc")
+    if len(speech) > _tts.TTS_MAX_CHARS:
+        raise HTTPException(status_code=413, detail=f"Đoạn đọc tối đa {_tts.TTS_MAX_CHARS} ký tự")
+    voice = body.voice if body.voice in _tts.ALLOWED_VOICES else None
+
+    meter = UsageMeter(endpoint="/api/tts")
+    reservation = _billing_reserve(auth_info, meter.endpoint, kind="tts")
+    try:
+        wav, usage = await run_in_threadpool(_tts.synthesize, speech, voice)
+    except Exception as exc:
+        billing.refund(reservation, str(exc))
+        print(f"[api/tts] Error: {exc}")
+        raise HTTPException(status_code=502, detail="Không tạo được giọng đọc, bà con thử lại nhé")
+    meter.add(
+        "tts",
+        usage.get("model") or _tts.TTS_MODEL,
+        usage.get("input_tokens", 0),
+        usage.get("output_tokens", 0),
+        estimated=bool(usage.get("estimated")),
+    )
+    fields = _credit_fields(billing.finish(reservation, meter))
+    headers = {"Cache-Control": "no-store", "X-Audio-Tokens": str(usage.get("output_tokens", 0))}
+    if fields.get("credits_used") is not None:
+        headers["X-Credits-Used"] = str(fields["credits_used"])
+    if fields.get("credits_left") is not None:
+        headers["X-Credits-Left"] = str(fields["credits_left"])
+    return Response(content=wav, media_type="audio/wav", headers=headers)
 
 
 import base64 as _vision_base64

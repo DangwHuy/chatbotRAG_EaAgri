@@ -11,3 +11,4 @@ langchain-google-genai
 langchain-chroma
 pypdf
 gradio
+google-genai
