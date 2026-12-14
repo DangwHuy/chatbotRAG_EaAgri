@@ -102,3 +102,11 @@ class DeepSeekPricingTests(unittest.TestCase):
                              {"input_tokens": 7000, "output_tokens": 1000, "cache_read_tokens": 5000})
         self.assertEqual(meter.calls[0].cached_tokens, 5000)
         self.assertEqual(meter.to_ledger()["calls"][0]["cached"], 5000)
+
+
+class SpeechNotesTests(unittest.TestCase):
+    def test_notes_and_brackets_removed(self):
+        text = ("Bà con phun Metalaxyl (tên thương mại Ridomil) cho gốc. [Nguồn: Cục BVTV]\n"
+                "Lưu ý: đeo khẩu trang khi phun.\n*Ghi chú: liều theo nhãn.*\nNguồn tham khảo: tài liệu A")
+        out = tts.clean_for_speech(text)
+        self.assertEqual(out, "Bà con phun Metalaxyl cho gốc.")

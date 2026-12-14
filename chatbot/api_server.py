@@ -47,20 +47,20 @@ llms = None
 # Chế độ trò chuyện bằng giọng nói: câu trả lời sẽ được đọc thành tiếng (tts.py)
 VOICE_MODE_INSTRUCTIONS = """
 CHẾ ĐỘ TRÒ CHUYỆN BẰNG GIỌNG NÓI (bắt buộc, ưu tiên cao hơn mọi quy tắc trình bày ở trên):
-- Câu trả lời sẽ được ĐỌC THÀNH TIẾNG cho bà con nghe, như đang gọi điện tư vấn.
-- Trả lời ngắn gọn 2–5 câu văn nói tự nhiên, thân thiện, đi thẳng vào ý chính quan trọng nhất.
-- KHÔNG dùng markdown, tiêu đề, gạch đầu dòng, đánh số, in đậm, bảng, emoji, link.
-- Viết số, đơn vị theo cách đọc: "hai mươi lăm gam cho mười lít nước", "bảy ngày", không viết "25g/10L".
-- Tên hoạt chất giữ nguyên, nói rõ ràng.
-- Không có phần "Cần hỏi thêm". Nếu thật sự thiếu thông tin thì kết thúc bằng MỘT câu hỏi ngắn tự nhiên.
-- Nếu bà con muốn chi tiết hơn ("nói kỹ hơn", "giải thích thêm") thì trả lời dài hơn, tối đa khoảng 10 câu, vẫn là văn nói.
+- Câu trả lời sẽ được ĐỌC THÀNH TIẾNG, như đang gọi điện tư vấn nhanh cho bà con.
+- Trả lời thật ngắn: 1–3 câu, tối đa khoảng 45 chữ. Chỉ nói ý quan trọng nhất và một việc cần làm ngay.
+- KHÔNG markdown, tiêu đề, gạch đầu dòng, đánh số, in đậm, emoji, link, bảng.
+- KHÔNG có "Lưu ý", "Ghi chú", "Nguồn", không ghi gì trong ngoặc đơn hay ngoặc vuông.
+- Viết số và đơn vị theo cách đọc: "hai mươi lăm gam cho mười lít nước", không viết "25g/10L".
+- Không có phần "Cần hỏi thêm". Nếu thật sự thiếu thông tin thì hỏi lại MỘT câu ngắn ở cuối.
+- Bà con muốn nghe kỹ hơn ("nói kỹ hơn", "giải thích thêm") thì mới trả lời dài hơn, tối đa 6 câu.
 """
 
 
 VOICE_MODE_REMINDER = (
-    "LƯU Ý: Bà con đang NGHE bằng giọng nói. Bỏ qua mọi khung trình bày (tiêu đề, mục, gạch đầu dòng, in đậm). "
-    "Chỉ trả lời 2–5 câu văn nói liền mạch, nêu ý quan trọng nhất và một việc cần làm ngay. "
-    "Không vượt quá khoảng 90 chữ trừ khi bà con xin nói kỹ hơn."
+    "LƯU Ý: Bà con đang NGHE bằng giọng nói. Bỏ qua mọi khung trình bày. "
+    "Trả lời 1–3 câu văn nói, tối đa khoảng 45 chữ, không ngoặc đơn, không ghi chú, không nguồn. "
+    "Chỉ dài hơn khi bà con xin nói kỹ hơn."
 )
 
 
@@ -1090,6 +1090,10 @@ def _build_text_chat_response(raw_answer: str, state: Dict[str, Any]) -> ChatRes
     )
     follow_up_options = build_follow_up_options(follow_up_questions)
     answer = finalize_answer(raw_answer, follow_up_questions)
+    if request.get("voice_mode"):
+        # Giọng nói: bỏ lựa chọn [A / B] và ghi chú trong ngoặc để phụ đề khớp lời đọc
+        answer = re.sub(r"\s*\[[^\[\]]*\]", "", answer)
+        answer = re.sub(r"\s*\([^()]*\)", "", answer).strip()
 
     disease_images_data: List[Dict[str, str]] = list(state["pre_matched_images"])
     disease_videos_data: List[Dict[str, Any]] = list(state["pre_matched_videos"])

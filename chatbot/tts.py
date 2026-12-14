@@ -19,11 +19,8 @@ TTS_SAMPLE_RATE = 24000
 TTS_MAX_CHARS = int(os.getenv("TTS_MAX_CHARS", "600"))  # mỗi request /api/tts
 TTS_CHUNK_CHARS = 400  # cỡ đoạn app nên gửi để phát đoạn đầu sớm
 
-# Hướng dẫn giọng đọc đặt trước nội dung (Gemini TTS điều khiển giọng bằng lời nhắc)
-TTS_STYLE = (
-    "Đọc bằng tiếng Việt giọng miền Nam ấm áp, thân thiện, tốc độ vừa phải, "
-    "rõ ràng như kỹ sư nông nghiệp đang tư vấn cho bà con: "
-)
+# Không gắn lời dặn giọng đọc trước nội dung: model TTS bản lite đọc luôn lời dặn đó
+# (âm thanh dài gấp ~3 lần, tốn gấp ~3 tiền). Chỉ gửi đúng chữ cần đọc.
 
 _client = None
 
@@ -44,6 +41,10 @@ def clean_for_speech(text: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)  # link -> chữ
     s = re.sub(r"https?://\S+", " ", s)
     s = re.sub(r"`{1,3}[^`]*`{1,3}", " ", s)
+    # Ghi chú không cần đọc: dòng "Lưu ý / Ghi chú / Nguồn ...", phần trong ngoặc
+    s = re.sub(r"^\s*[*_>]*\s*(?:lưu ý|ghi chú|chú thích|nguồn(?: tham khảo)?)\b.*$", "", s, flags=re.M | re.I)
+    s = re.sub(r"\s*\([^()]*\)", "", s)
+    s = re.sub(r"\s*\[[^\[\]]*\]", "", s)
     s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s, flags=re.M)  # tiêu đề
     s = re.sub(r"^\s*(?:[-*•+]|\d+[.)])\s+", "", s, flags=re.M)  # gạch đầu dòng
     s = re.sub(r"[*_~>|#]", "", s)
@@ -117,7 +118,7 @@ def synthesize(text: str, voice: Optional[str] = None) -> Tuple[bytes, Dict[str,
         raise ValueError("empty text")
     resp = _get_client().models.generate_content(
         model=TTS_MODEL,
-        contents=TTS_STYLE + speech,
+        contents=speech,
         config=types.GenerateContentConfig(
             response_modalities=["AUDIO"],
             speech_config=types.SpeechConfig(
