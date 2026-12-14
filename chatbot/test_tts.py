@@ -110,3 +110,41 @@ class SpeechNotesTests(unittest.TestCase):
                 "Lưu ý: đeo khẩu trang khi phun.\n*Ghi chú: liều theo nhãn.*\nNguồn tham khảo: tài liệu A")
         out = tts.clean_for_speech(text)
         self.assertEqual(out, "Bà con phun Metalaxyl cho gốc.")
+
+
+class FadeTests(unittest.TestCase):
+    def test_fade_in_out_edges_quiet(self):
+        from array import array
+        pcm = array("h", [20000] * 1000).tobytes()
+        out = array("h")
+        out.frombytes(tts._fade(pcm, fade_in=True, fade_out=True))
+        self.assertEqual(out[0], 0)
+        self.assertEqual(out[-1], 0)
+        self.assertEqual(out[500], 20000)
+        self.assertEqual(len(out), 1000)
+
+
+class TailArtifactTests(unittest.TestCase):
+    def _pcm(self, levels):
+        from array import array
+        a = array("h")
+        for lv in levels:  # mỗi mức = 10 ms sóng vuông biên độ lv
+            a.extend([lv if i % 2 else -lv for i in range(240)])
+        return a.tobytes()
+
+    def test_trailing_burst_after_silence_is_cut(self):
+        speech = [6000] * 50 + [300, 100, 50]
+        pcm = self._pcm(speech + [17000, 17000, 26000])
+        out = tts._trim_tail_artifact(pcm)
+        self.assertEqual(len(out), len(self._pcm(speech)))
+
+    def test_burst_starting_mid_window_is_cut(self):
+        from array import array
+        speech = self._pcm([6000] * 50 + [100, 80])
+        a = array("h", [50] * 120 + [20000] * 120)  # nửa im, nửa nhiễu
+        pcm = speech + a.tobytes() + self._pcm([18000, 26000])
+        self.assertEqual(tts._trim_tail_artifact(pcm), speech)
+
+    def test_loud_speech_to_the_end_is_kept(self):
+        pcm = self._pcm([9000] * 80)
+        self.assertEqual(tts._trim_tail_artifact(pcm), pcm)

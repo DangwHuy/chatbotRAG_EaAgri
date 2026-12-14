@@ -1291,6 +1291,80 @@ async def tts_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_securit
     return Response(content=wav, media_type="audio/wav", headers=headers)
 
 
+@app.post("/api/tts-stream")
+async def tts_stream_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_security)):
+    """Như /api/tts nhưng trả PCM 16-bit mono 24 kHz THEO DÒNG ngay khi Gemini sinh ra,
+    để app phát giọng sau ~0,6 giây thay vì đợi cả đoạn (~2–3 giây).
+    Header X-Credits-Per-Second: credits ước tính mỗi giây âm thanh (credits thật ghi vào ledger)."""
+    from fastapi.responses import StreamingResponse
+    from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
+    import tts as _tts
+
+    speech = _tts.clean_for_speech(body.text)
+    if not speech:
+        raise HTTPException(status_code=400, detail="Thiếu nội dung cần đọc")
+    if len(speech) > _tts.TTS_MAX_CHARS:
+        raise HTTPException(status_code=413, detail=f"Đoạn đọc tối đa {_tts.TTS_MAX_CHARS} ký tự")
+    voice = body.voice if body.voice in _tts.ALLOWED_VOICES else None
+
+    meter = UsageMeter(endpoint="/api/tts-stream")
+    reservation = _billing_reserve(auth_info, meter.endpoint, kind="tts")
+    usage: Dict[str, Any] = {}
+    sent = {"bytes": 0}
+    gen = _tts.synthesize_stream(speech, voice, usage)
+    try:
+        # Lấy khúc đầu trước khi trả response: lỗi Gemini -> 502 + hoàn credits
+        first = await run_in_threadpool(next, gen)
+    except Exception as exc:
+        billing.refund(reservation, str(exc))
+        print(f"[api/tts-stream] Error: {exc}")
+        raise HTTPException(status_code=502, detail="Không tạo được giọng đọc, bà con thử lại nhé")
+
+    def _settle() -> None:
+        try:
+            gen.close()
+            if not usage:
+                # Bà con ngắt lời giữa chừng: tính theo phần âm thanh đã tạo
+                usage.update({
+                    "model": _tts.TTS_MODEL,
+                    "input_tokens": max(1, len(speech) // 4),
+                    "output_tokens": round(sent["bytes"] / 2 / _tts.TTS_SAMPLE_RATE * 25),
+                    "estimated": True,
+                })
+            meter.add(
+                "tts",
+                usage.get("model") or _tts.TTS_MODEL,
+                usage.get("input_tokens", 0),
+                usage.get("output_tokens", 0),
+                estimated=bool(usage.get("estimated")),
+            )
+            billing.finish(reservation, meter)
+        except Exception as exc:
+            print(f"[api/tts-stream] billing error: {exc}")
+
+    async def _body():
+        try:
+            sent["bytes"] += len(first)
+            yield first
+            async for chunk in iterate_in_threadpool(gen):
+                sent["bytes"] += len(chunk)
+                yield chunk
+        finally:
+            await run_in_threadpool(_settle)
+
+    per_sec = pricing.usd_to_vnd(pricing.cost_usd(_tts.TTS_MODEL, 0, 25)) / pricing.CREDIT_UNIT_VND
+    return StreamingResponse(
+        _body(),
+        media_type="audio/L16; rate=24000; channels=1",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "X-Sample-Rate": str(_tts.TTS_SAMPLE_RATE),
+            "X-Credits-Per-Second": f"{per_sec:.4f}",
+        },
+    )
+
+
 import base64 as _vision_base64
 import json as _vision_json
 import requests as _vision_requests
