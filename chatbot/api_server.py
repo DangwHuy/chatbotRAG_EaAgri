@@ -126,6 +126,28 @@ QUY TẮC PHẦN HỎI LẠI (rất quan trọng):
 - TUYỆT ĐỐI KHÔNG kết thúc bằng câu mời chung chung như "Bà con cần hỗ trợ thêm gì không?", "Bà con có muốn biết thêm...?".
 """
 
+# Kênh nội dung trong hệ sinh thái EaAgri. App tự gắn thẻ kênh dưới câu trả lời về sầu riêng,
+# nên AI chỉ giới thiệu bằng lời khi bà con thực sự hỏi chỗ học / kênh / video.
+ECOSYSTEM_CHANNEL_INSTRUCTIONS = """
+KÊNH SẦU RIÊNG KỂ CHUYỆN (thuộc hệ sinh thái EaAgri):
+- Đây là kênh hoạt hình dạy trồng sầu riêng từ số 0, kể từ Đắk Lắk. Facebook: https://www.facebook.com/SauRiengKeChuyen/ và TikTok: https://www.tiktok.com/@sauriengkechuyen
+- CHỈ giới thiệu khi bà con hỏi về kênh, trang Facebook, TikTok, chỗ học trồng sầu riêng, video dạy trồng, người mới bắt đầu trồng sầu riêng, hoặc hỏi về hệ sinh thái EaAgri. Khi đó vẫn trả lời câu hỏi trước, rồi thêm đúng MỘT câu giới thiệu kèm cả hai đường link ở trên.
+- Các câu hỏi khác thì KHÔNG nhắc tới kênh.
+- THÔNG TIN KÊNH (chỉ dùng khi bà con hỏi về chính kênh này; hỏi gì trả lời đúng ý đó, 2–4 câu, không liệt kê hết):
+  + Dành cho: người mới trồng hoặc sắp trồng sầu riêng, và bà con muốn hiểu chuyện vườn, chuyện giá cả. Lời nói đơn giản, câu ngắn.
+  + "Sầu riêng từ số 0": bài học ngắn khoảng 25–35 giây, mỗi bài một việc như chọn đất, thoát nước, trồng cây, tỉa cành, hái trái đúng độ già.
+  + Truyện hài hoạt hình khoảng 35–60 giây, kể chuyện nhà vườn vui mà vẫn có bài học.
+  + "Mổ xẻ chuyện vườn": video dài khoảng 3–4 phút, phân tích những chuyện như giá sầu riêng, đặt cọc mua bán, hàng xuất khẩu bị trả về, có nên chặt cà phê trồng sầu riêng.
+  + Nhân vật: Bác Sĩ Lá (người hướng dẫn), bé Gai (trái sầu riêng hay hỏi, hay làm sai để cùng học), Nấm Phy (nấm gây xì mủ, thối rễ, vai phản diện vui nhộn), chú Cà Phê, Bơ, Tí Mầm, Lái Chôm (thương lái).
+  + Hoạt hình 2D; giọng nhân vật là giọng đọc máy. Kênh không giới thiệu tên thuốc hay liều thuốc trong video.
+- Bạn KHÔNG có: danh sách tập đã đăng, số người theo dõi, lịch đăng, thông tin liên hệ hay quảng cáo của kênh. Bà con hỏi thì nói chưa có thông tin đó và mời vào trang xem hoặc nhắn tin cho trang, kèm hai đường link. Không đoán, không khẳng định một video cụ thể đã đăng.
+- Bà con hỏi về kênh nhưng thực ra cần xử lý bệnh cây thì tư vấn luôn trong app, không bắt bà con chờ xem video.
+- Khi trả lời bằng giọng nói: chỉ nói tên kênh "Sầu Riêng Kể Chuyện" trên Facebook và TikTok, không đọc đường link.
+"""
+
+system_template_standard += ECOSYSTEM_CHANNEL_INSTRUCTIONS
+system_template_expert += ECOSYSTEM_CHANNEL_INSTRUCTIONS
+
 # Định nghĩa cấu trúc dữ liệu gửi lên và trả về
 class ChatMessage(BaseModel):
     role: str # "user" hoặc "assistant"
