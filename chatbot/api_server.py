@@ -1,7 +1,10 @@
 import os
 import re
+import anyio
 from fastapi import Body, FastAPI, HTTPException, Query, Header, Security, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Any, Dict, List, Optional, Tuple
@@ -815,7 +818,7 @@ def verify_security(
         return decoded_token
     except Exception as e:
         print(f"[Security] Lỗi xác thực Firebase Token: {e}")
-        raise HTTPException(status_code=401, detail=f"Token đăng nhập không hợp lệ hoặc đã hết hạn. Chi tiết lỗi từ server: {str(e)}")
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn. Bà con đăng nhập lại giúp nhé.")
 
 def analyze_user_intent(question: str, history: List[Dict[str, str]], llm, meter: Optional[UsageMeter] = None) -> str:
     from langchain_core.messages import SystemMessage, HumanMessage
@@ -951,13 +954,16 @@ def _iter_llm_stream_chunks(selected_llm: Any, messages: list, meter: Optional[U
             )
 
 
-def _prepare_text_chat_state(payload: Any, meter: Optional[UsageMeter] = None) -> Dict[str, Any]:
+def _prepare_text_chat_state(
+    payload: Any, meter: Optional[UsageMeter] = None, auth_info: Any = None
+) -> Dict[str, Any]:
     if not retrievers or not llms:
         raise HTTPException(status_code=500, detail="Hệ thống AI chưa sẵn sàng")
 
     from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
     request = normalize_chat_payload(payload)
+    request["user_id"] = _trusted_user_id(auth_info, request.get("user_id"))
     requested_model = request["model_provider"]
     if requested_model not in llms:
         print(f"[api/chat] model_provider '{requested_model}' khong ho tro, tu dong dung gemini.")
@@ -1168,6 +1174,48 @@ def _billing_reserve(auth_info: Any, endpoint: str, images: int = 0, kind: str =
         return None
 
 
+def _trusted_user_id(auth_info: Any, requested: Optional[str]) -> str:
+    """Mã người dùng được phép đọc dữ liệu vườn.
+
+    Đăng nhập bằng Firebase thì LUÔN dùng uid trong token, bỏ qua userId client gửi lên.
+    Chỉ máy chủ nội bộ (X-API-Key) hoặc môi trường dev tắt bảo mật mới được chỉ định người khác.
+    """
+    if not isinstance(auth_info, dict):
+        return ""
+    if auth_info.get("type") in {"api_key", "disabled"}:
+        return (requested or "").strip()
+    return str(auth_info.get("uid") or auth_info.get("user_id") or "").strip()
+
+
+GENERIC_AI_ERROR = "Ea AI đang gặp sự cố, bà con chờ vài phút rồi thử lại nhé."
+
+
+def _public_error(exc: Exception) -> str:
+    """Lời báo lỗi gửi về app; chi tiết kỹ thuật chỉ ghi ở log server."""
+    if isinstance(exc, HTTPException) and exc.status_code < 500 and isinstance(exc.detail, str):
+        return exc.detail
+    return GENERIC_AI_ERROR
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse luôn gọi on_close khi kết thúc, kể cả lúc client ngắt giữa chừng.
+
+    Starlette không đóng generator khi client ngắt, nên phần quyết toán credits trong
+    finally có thể chờ bộ dọn rác tới hàng giờ.
+    """
+
+    def __init__(self, *args: Any, on_close: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self._on_close)
+
+
 def _credit_fields(summary: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not summary:
         return {}
@@ -1184,15 +1232,16 @@ async def chat_endpoint(payload: Any = Body(...), auth_info: Any = Depends(verif
     meter = UsageMeter(endpoint="/api/chat")
     reservation = _billing_reserve(auth_info, meter.endpoint)
     try:
-        state = _prepare_text_chat_state(payload, meter)
+        state = _prepare_text_chat_state(payload, meter, auth_info)
         raw_answer = _invoke_llm_metered(state["selected_llm"], state["messages"], meter)
         chat_resp = _build_text_chat_response(raw_answer, state)
     except HTTPException as exc:
         billing.refund(reservation, str(exc.detail))
         raise
     except Exception as e:
+        print(f"[api/chat] Error: {e}")
         billing.refund(reservation, str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=GENERIC_AI_ERROR)
     for key, value in _credit_fields(billing.finish(reservation, meter)).items():
         setattr(chat_resp, key, value)
     return chat_resp
@@ -1200,7 +1249,6 @@ async def chat_endpoint(payload: Any = Body(...), auth_info: Any = Depends(verif
 
 @app.post("/api/chat-stream")
 async def chat_stream_endpoint(payload: Any = Body(...), auth_info: Any = Depends(verify_security)):
-    from fastapi.responses import StreamingResponse
     import json as _stream_json
 
     if not retrievers or not llms:
@@ -1209,12 +1257,13 @@ async def chat_stream_endpoint(payload: Any = Body(...), auth_info: Any = Depend
     meter = UsageMeter(endpoint="/api/chat-stream")
     reservation = _billing_reserve(auth_info, meter.endpoint)
 
+    billed = {"done": False}
+
     def _event_stream():
-        settled = False
         llm_stream = None
         try:
             yield _stream_json.dumps({"type": "status", "message": "Đang tra cứu dữ liệu..."}, ensure_ascii=False) + "\n"
-            state = _prepare_text_chat_state(payload, meter)
+            state = _prepare_text_chat_state(payload, meter, auth_info)
             chunks: List[str] = []
             llm_stream = _iter_llm_stream_chunks(state["selected_llm"], state["messages"], meter)
             for delta in llm_stream:
@@ -1225,24 +1274,34 @@ async def chat_stream_endpoint(payload: Any = Body(...), auth_info: Any = Depend
             chat_resp = _build_text_chat_response(raw_answer, state)
             done_payload = chat_resp.model_dump()
             done_payload.update(_credit_fields(billing.finish(reservation, meter)))
-            settled = True
+            billed["done"] = True
             done_payload["type"] = "done"
             yield _stream_json.dumps(done_payload, ensure_ascii=False) + "\n"
         except Exception as exc:
             print(f"[api/chat-stream] Error: {exc}")
-            if not settled:
+            if not billed["done"]:
                 billing.refund(reservation, str(exc))
-                settled = True
-            yield _stream_json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+                billed["done"] = True
+            yield _stream_json.dumps({"type": "error", "detail": _public_error(exc)}, ensure_ascii=False) + "\n"
         finally:
-            if not settled:
+            if not billed["done"]:
                 # Client ngắt giữa chừng: tính đúng số token đã sinh ra
                 if llm_stream is not None:
                     llm_stream.close()
                 billing.finish(reservation, meter)
+                billed["done"] = True
 
-    return StreamingResponse(
-        _event_stream(),
+    stream = _event_stream()
+
+    def _close_stream() -> None:
+        stream.close()  # chạy finally ở trên ngay khi client ngắt
+        if not billed["done"]:
+            billed["done"] = True
+            billing.refund(reservation, "client_disconnected")
+
+    return ClosingStreamingResponse(
+        stream,
+        on_close=_close_stream,
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1256,7 +1315,6 @@ class TtsRequest(BaseModel):
 @app.post("/api/tts")
 async def tts_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_security)):
     """Đọc một đoạn câu trả lời thành giọng nói tự nhiên (WAV 24 kHz). Trừ credits theo token âm thanh."""
-    from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import Response
     import tts as _tts
 
@@ -1296,8 +1354,7 @@ async def tts_stream_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_
     """Như /api/tts nhưng trả PCM 16-bit mono 24 kHz THEO DÒNG ngay khi Gemini sinh ra,
     để app phát giọng sau ~0,6 giây thay vì đợi cả đoạn (~2–3 giây).
     Header X-Credits-Per-Second: credits ước tính mỗi giây âm thanh (credits thật ghi vào ledger)."""
-    from fastapi.responses import StreamingResponse
-    from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
+    from starlette.concurrency import iterate_in_threadpool
     import tts as _tts
 
     speech = _tts.clean_for_speech(body.text)
@@ -1320,7 +1377,12 @@ async def tts_stream_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_
         print(f"[api/tts-stream] Error: {exc}")
         raise HTTPException(status_code=502, detail="Không tạo được giọng đọc, bà con thử lại nhé")
 
+    billed = {"done": False}
+
     def _settle() -> None:
+        if billed["done"]:
+            return
+        billed["done"] = True
         try:
             gen.close()
             if not usage:
@@ -1343,18 +1405,16 @@ async def tts_stream_endpoint(body: TtsRequest, auth_info: Any = Depends(verify_
             print(f"[api/tts-stream] billing error: {exc}")
 
     async def _body():
-        try:
-            sent["bytes"] += len(first)
-            yield first
-            async for chunk in iterate_in_threadpool(gen):
-                sent["bytes"] += len(chunk)
-                yield chunk
-        finally:
-            await run_in_threadpool(_settle)
+        sent["bytes"] += len(first)
+        yield first
+        async for chunk in iterate_in_threadpool(gen):
+            sent["bytes"] += len(chunk)
+            yield chunk
 
     per_sec = pricing.usd_to_vnd(pricing.cost_usd(_tts.TTS_MODEL, 0, 25)) / pricing.CREDIT_UNIT_VND
-    return StreamingResponse(
+    return ClosingStreamingResponse(
         _body(),
+        on_close=_settle,
         media_type="audio/L16; rate=24000; channels=1",
         headers={
             "Cache-Control": "no-store",
@@ -1473,6 +1533,7 @@ def _prepare_image_chat_state(
     user_id: Optional[str],
     userId: Optional[str],
     meter: Optional[UsageMeter] = None,
+    auth_info: Any = None,
 ) -> Dict[str, Any]:
     data_urls = [
         f"data:{mime};base64,{_vision_base64.b64encode(raw).decode('utf-8')}"
@@ -1482,7 +1543,7 @@ def _prepare_image_chat_state(
     effective_question = (question or "").strip() or (
         "Kiểm tra giúp tôi cây trong ảnh đang bị vấn đề gì và hướng dẫn cách xử lý?"
     )
-    uid = (userId or user_id or "").strip() or None
+    uid = _trusted_user_id(auth_info, userId or user_id) or None
 
     history_items = []
     try:
@@ -1688,7 +1749,7 @@ async def chat_with_images_endpoint(
     meter = UsageMeter(endpoint="/api/chat-with-images", images=len(raw_images))
     reservation = _billing_reserve(auth_info, meter.endpoint, len(raw_images))
     try:
-        state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId, meter)
+        state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId, meter, auth_info)
     except Exception as exc:
         billing.refund(reservation, str(exc))
         raise
@@ -1697,7 +1758,7 @@ async def chat_with_images_endpoint(
     except Exception as llm_exc:
         print(f"[ChatWithImages] Lỗi Vision LLM ({state['provider_key']}): {llm_exc}")
         billing.refund(reservation, str(llm_exc))
-        raise HTTPException(status_code=502, detail=f"Lỗi phân tích ảnh AI: {str(llm_exc)}")
+        raise HTTPException(status_code=502, detail=GENERIC_AI_ERROR)
     resp_obj = _build_image_chat_response(answer_text, state)
     for key, value in _credit_fields(billing.finish(reservation, meter)).items():
         setattr(resp_obj, key, value)
@@ -1714,18 +1775,18 @@ async def chat_with_images_stream_endpoint(
     userId: Optional[str] = Form(None),
     auth_info: Any = Depends(verify_security),
 ):
-    from fastapi.responses import StreamingResponse
 
     raw_images = await _read_uploaded_images(files)
     meter = UsageMeter(endpoint="/api/chat-with-images-stream", images=len(raw_images))
     reservation = _billing_reserve(auth_info, meter.endpoint, len(raw_images))
 
+    billed = {"done": False}
+
     def _event_stream():
-        settled = False
         llm_stream = None
         try:
             yield _vision_json.dumps({"type": "status", "message": "Đang phân tích hình ảnh..."}, ensure_ascii=False) + "\n"
-            state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId, meter)
+            state = _prepare_image_chat_state(raw_images, question, history, model_provider, user_id, userId, meter, auth_info)
             chunks: List[str] = []
             llm_stream = _iter_llm_stream_chunks(state["selected_llm"], state["messages"], meter)
             for delta in llm_stream:
@@ -1735,23 +1796,33 @@ async def chat_with_images_stream_endpoint(
             resp_obj = _build_image_chat_response("".join(chunks), state)
             done_payload = resp_obj.model_dump()
             done_payload.update(_credit_fields(billing.finish(reservation, meter)))
-            settled = True
+            billed["done"] = True
             done_payload["type"] = "done"
             yield _vision_json.dumps(done_payload, ensure_ascii=False) + "\n"
         except Exception as exc:
             print(f"[ChatWithImagesStream] Error: {exc}")
-            if not settled:
+            if not billed["done"]:
                 billing.refund(reservation, str(exc))
-                settled = True
-            yield _vision_json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+                billed["done"] = True
+            yield _vision_json.dumps({"type": "error", "detail": _public_error(exc)}, ensure_ascii=False) + "\n"
         finally:
-            if not settled:
+            if not billed["done"]:
                 if llm_stream is not None:
                     llm_stream.close()
                 billing.finish(reservation, meter)
+                billed["done"] = True
 
-    return StreamingResponse(
-        _event_stream(),
+    stream = _event_stream()
+
+    def _close_stream() -> None:
+        stream.close()  # chạy finally ở trên ngay khi client ngắt
+        if not billed["done"]:
+            billed["done"] = True
+            billing.refund(reservation, "client_disconnected")
+
+    return ClosingStreamingResponse(
+        stream,
+        on_close=_close_stream,
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1776,7 +1847,8 @@ async def wallet_endpoint(auth_info: Any = Depends(verify_security)):
     try:
         return billing.get_wallet(uid)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Không đọc được ví credits: {exc}")
+        print(f"[api/wallet] Error: {exc}")
+        raise HTTPException(status_code=500, detail="Không đọc được ví credits, bà con thử lại nhé.")
 
 
 @app.post("/api/wallet/grant")
